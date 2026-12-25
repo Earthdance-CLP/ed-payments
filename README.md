@@ -11,7 +11,7 @@ disputes and reconciliation. An app prices things, keeps its own records and dec
 means for them, in callbacks. It never calls Stripe or PayPal itself. The rules an app (and a
 coding agent working in it) follows are in [`AGENTS.md`](AGENTS.md), shipped in the package.
 
-**Status:** v0.16.0: payments in USD, one-off and monthly (schedules): hosted, embedded and on-page checkouts (Stripe Checkout or Payment Element, PayPal), saved
+**Status:** v0.17.0: payments in USD, one-off and monthly (schedules): hosted, embedded and on-page checkouts (Stripe Checkout or Payment Element, PayPal), saved
 methods charged off-session (Stripe cards and bank accounts, PayPal-vaulted cards and PayPal accounts), on-session retries. Not here: subscriptions, order models, emails.
 The plans it was built from are ed-schedule's `payments_library_plan.md` (v0.1) and the v0.2 plan
 ("own all payment paths, bids included").
@@ -20,7 +20,7 @@ The plans it was built from are ed-schedule's `payments_library_plan.md` (v0.1) 
 
 The example app (`example/convex`) is a complete host; these are its files.
 
-**1. Install and mount.** `npm install github:adamaviner/ed-payments#v0.16.0` (pnpm: `pnpm add ...`).
+**1. Install and mount.** `npm install github:adamaviner/ed-payments#v0.17.0` (pnpm: `pnpm add ...`).
 
 ```ts
 // convex/convex.config.ts
@@ -97,6 +97,7 @@ export const {
   resolveIssue,
   retryCharge,
   giveUpCharge,
+  cancelVerifying, // gives up a payment waiting on micro-deposits; pass it to the admin page too
 } = payments.adminApi({ skipApproval: true })
 // optional: export paypalHistory too, for an admin page searching PayPal by email (see API)
 ```
@@ -195,7 +196,9 @@ embedded.processor === 'paypal' ? (
   `refund_needed`, never kept. While a PayPal capture is under way the cancel is refused with the
   sentence "This payment is being paid right now…" (show it, then check the checkout again); a
   capture that died more than five minutes ago doesn't block it, PayPal being asked first.
-  Call it for the unused embedded checkout after `onFallback` too.
+  Call it for the unused embedded checkout after `onFallback` too. A payment waiting on micro-deposits is left waiting
+  (`{ status: 'verifying' }`), so an Edit button can't drop it unasked: when the payer asks to give it up and pay
+  another way, pass `verifying: true`.
 - Webhooks, refunds, the sweep and the comparison treat these checkouts like any other.
 
 **Saving a method and paying a retry with Stripe: `StripeSaveMethod` and `StripeRetryPayment`.**
@@ -234,6 +237,9 @@ merely opening forms use up a payer's tries.
   confirm an intent whose method types or options differ from the form's. Saving is `setupFutureUsage:
 'off_session'`, and bank accounts are verified at once (Financial Connections, no micro-deposits).
   Card is listed first.
+- **A retry whose answer was lost** (a connection dropped while Stripe confirmed) isn't called a decline: the payer goes to
+  `returnUrl` (default the same page) with `?payment_intent=`, and that page asks the server how it stands
+  (`checkoutReturnToken`, `useCheckoutReturn`), so it must handle that. `navigate` replaces the full page load.
 - **Stripe.js** is loaded from `https://js.stripe.com/endive/stripe.js`, as for the embedded Checkout,
   with the app's publishable key. If it or the element doesn't load, the form says so and its button
   stays off.
@@ -294,7 +300,8 @@ component, built from the pieces below. The app gives the tabs it allows and the
   `classNames` (`root`, `tabList`, `tab`, `selectedTab`, `hint`, `panel`, `fallback`) added to the library's own.
 - **`onBusy(busy)`** is true from a press until it settles: the app's `start`, then Stripe's confirm (a card's security
   check included), or PayPal's window and the capture; false once it is paid, declined, refused or PayPal's window is
-  closed. The tabs are held then; hold the app's own controls that change the payment (amount, frequency) on it too.
+  closed. The tabs are held then; hold the app's own controls that change the payment (amount, frequency) on it too: a
+  change made during a press shows once it ends. A form taken off the page in the middle of one still says when it is over.
 - **`link={false}`** hides Link on Stripe's forms (`link` is passed to `StripeOnPagePayment` / `StripeRetryPayment`,
   below). `payer.phone` fills in Link's mobile number.
 - **Retry mode** (`retry={{ amountCents, start, onPaid, returnUrl? }}`): paying a declined off-session charge on the
@@ -417,7 +424,10 @@ call; a reload asks again, which the library answers the same. It returns one of
 with `purpose` and `ref` on the settled states (and `verification`, `{ url, arrivesAt, deadline }` or null, on `verifying`).
 `<CheckoutVerifying verification={result.verification} words={…} />` shows that state in default words, heading "Waiting
 for bank check", what to do, Stripe's link and the dates (`VERIFYING_WORDS`; `words` rewords any of them), since it is the
-one state with a link to give. `retry()` to ask again after `request_failed`
+one state with a link to give. With `giveUp={{ cancelCheckout: api.payments.cancelCheckout, checkoutId, onDone: result.retry }}`
+it also offers to cancel that payment and pay another way, asked twice; `checkoutId` is what your start returned, which the
+page that started it keeps (the example uses `sessionStorage`). Only payments made on the app's own page can be cancelled:
+Stripe refuses for its hosted page, and the payer is told so. `retry()` to ask again after `request_failed`
 (each call counts against the few the library allows per checkout; a token that isn't one of this app's checkouts
 counts nothing and asks no processor).
 
@@ -429,21 +439,23 @@ if (result.state === 'checking') return <p>Confirming your payment…</p>
 
 **The admin page: `<PaymentsAdminPage>`.** Tabs: To do (refunds to do: approve, send, mark refunded
 elsewhere, don't refund; and open issues: mark resolved, or for a charge with an unknown outcome try again or give up;
-its count is `openCount`), Paid (every paid payment, to refund in full or in part), Failed (with the processor's reason),
-Waiting for bank check (bank payments waiting on micro-deposits, with Stripe's deadline), On the way (bank payments) and Abandoned, each from `byStatus`. The page keeps its own tab; pass `tab` and
+its count is `openCount`), Paid (every paid payment, to refund in full or in part; first those that arrived for a sale the app refused, so money still owed
+stays findable after "don't refund"), Failed (with the processor's reason),
+Waiting for bank check (bank payments waiting on micro-deposits, with Stripe's deadline; with the `cancelVerifying` prop an admin can cancel one), On the way (bank payments) and Abandoned, each from `byStatus`. The page keeps its own tab; pass `tab` and
 `onTabChange` to keep it in the app's URL. Amounts are typed in dollars and checked
 against what is left (paid, less refunded, less open refunds, failed ones included until sent again or
 dismissed) before the server checks again; a refund recorded but not sent clears its form and waits in
 refunds to do;
 anything that moves money asks twice; every action shows its error by its row; nothing changes on the
 page until the server says so. `refundQuestion` lets the app ask something before a refund (e.g. "Put
-this item back on sale?" when it refunds everything left): the refund waits until one answer is picked,
+this item back on sale?" when it refunds everything left; check `checkout.status === 'paid'`, as a `refund_needed` one was never sold): the refund waits until one answer is picked,
 none is picked for the admin, and the answer is kept on the refund as `hostData[key]` (shown in the
 ledger, passed to `on.refunded`).
 
 ```tsx
 <PaymentsAdminPage
   api={api.paymentsAdmin} // the module from step 4, checked against the library's adminApi
+  cancelVerifying={api.paymentsAdmin.cancelVerifying} // optional: cancelling a payment that waits on micro-deposits
   auth={{ token }} // only for apps with their own session tokens; leave out on Convex auth
   refLink={(ref) => (ref.type === 'item' ? <Link to={`/items/${ref.id}`}>The item</Link> : null)}
   refundQuestion={(checkout, amountCents, leftCents) =>
@@ -633,7 +645,8 @@ await payments.schedulesFor(ctx, owner) // also schedulesForRef(ref), getSchedul
 - **States.** `created` → `pending` (at the processor) → `paid`. A bank payment goes `processing` first
   (days), then `paid` or `failed`. A Stripe bank payment started with `bankVerification: 'microdeposits'` whose payer
   typed the account in is `verifying` first (up to 10 days, until they confirm two small deposits), then `processing`, or
-  `failed` (`verification_expired`) when Stripe gives up; it never expires. A `failed` payment never goes back to `processing` on a late event; only a
+  `failed` (`verification_expired`) when Stripe gives up; it never expires, and ends `abandoned` only when its payer or an
+  admin gives it up. A `failed` payment never goes back to `processing` on a late event; only a
   checkout whose start failed (the processor's answer was lost) can. Unpaid past `expiresAt` → `abandoned` (never for off-session
   charges, which end paid, failed or by a person's decision); the optional `abandoned` callback is told, with why
   (`expired`, `cancelled`, `replaced`, `closed`), so an app needs no timer of its own. Paid but refused by the app (or not the
@@ -698,11 +711,12 @@ MERCHANT`). `savePaypalMethod` turns the approved token into a payment token and
   after the charge was recorded. A Stripe method saved outside the library (an adopted Customer's) is
   recorded once by `savedMethods` or `verifyMethodOwner` before it can be charged.
 - **On-session retries with PayPal.** `retryWithPaypal` makes an order for PayPal's buttons (a PayPal
-  account or a card), settled like an embedded checkout. One retry is open at a time: asking for the
-  other processor closes the open one (a Stripe PaymentIntent canceled first).
+  account or a card), settled like an on-page one: a card declined at capture leaves it `pending` under a new order
+  (`completeReturn` answers `declined` and `reordered`), so ask `retryWithPaypal` for the order at every press. One retry
+  is open at a time: asking for the other processor closes the open one (a Stripe PaymentIntent canceled first).
 - **On-session retries.** `retryOnSession` makes a PaymentIntent for the same amount (card or bank,
   the buyer's choice), or hands back the one still waiting, so two tabs can't each pay; one already on
-  its way is refused. A decline there only notes the error (the buyer tries again on the page); paid,
+  its way is refused, and one whose start died is started again under the same key. A decline there only notes the error (the buyer tries again on the page); paid,
   processing and a bounced bank payment settle as above. The sweep cancels expired ones at Stripe.
 - **Tags.** Stripe `metadata.app` + `metadata.checkoutId` (sessions, their PaymentIntents, direct
   PaymentIntents, refunds), PayPal `custom_id` = `<app>:<checkoutId>`. A webhook for anything without
@@ -738,11 +752,12 @@ MERCHANT`). `savePaypalMethod` turns the approved token into a payment token and
   lacks are recorded, as Stripe's are); PayPal Transaction Search for
   captures the component lacks (skipped, logged once a day, when PayPal refuses it). Differences are
   issues; one that goes away is resolved. The digest (`issuesDigest`) hands new issues to `on.issues`.
-  Stripe's lists throw at their page cap; the checkouts here and PayPal's search stop there, and the result says
-  `truncated` (logged), so a partial comparison is never taken for a whole one.
+  Stripe's lists throw at their page cap; the checkouts here and PayPal's search stop there, and a payment that can't be
+  read is skipped: the result then says `truncated` (logged), so a partial comparison is never taken for a whole one.
 - **Rate limits** on every public entry: `start`, `setupPaymentMethod`, `setupPaypalMethod`,
   `savePaypalMethod`, `savedMethods`, `verifyMethodOwner`, `removeSavedMethod`, `retryOnSession`,
-  `retryWithPaypal`, the return page and `cancelCheckout`. Per key, per window: the `limitKey` the host
+  `retryWithPaypal`, `startScheduleCheckout` for an owner new to Stripe (a Customer is made), the return page and
+  `cancelCheckout`. Per key, per window: the `limitKey` the host
   passes (each of those takes one), else the signed-in user, else the payer's email (the owner, for the
   saved-method lists and checks; the token on the return page); and for everyone together per minute.
   Listing and checking saved methods allow four times as many. Defaults 5 per 10 minutes and 30 a minute (the
@@ -856,13 +871,14 @@ Per deployment (dev, prod), on the Convex deployment (`npx convex env set`):
   "Transaction search" under the REST app's features (it can take hours to reach tokens). For PayPal's
   vault: the account approved for Expanded Checkout (advanced card payments) and "Save payment methods"
   ticked on the REST app (live and sandbox apps each have their own switches).
-- Webhooks, with exactly the library's events:
+- Webhooks, with the library's events:
   `npx ed-payments webhooks --stripe https://<deployment>.convex.site/stripe/webhook --env-file <file>`
   (prints the new `STRIPE_WEBHOOK_SECRET` once) and
   `npx ed-payments webhooks --paypal https://<deployment>.convex.site/paypal/webhook --env-file <file>`
   (prints the `PAYPAL_WEBHOOK_ID`). Run again after upgrading the library; `--extra-events` for events
-  the app's own handler needs; `--dry-run` shows what would change; `--remove` deletes it; live keys
-  need `--live`. By hand instead: the lists are `STRIPE_EVENTS` and `PAYPAL_EVENTS`. The CLI prints the new Stripe signing secret: run it in your own terminal, not where CI logs are kept.
+  the app's own handler needs (those already on the webhook are kept without it, and replaced with it; `''` for none);
+  `--dry-run` shows what would change; `--remove` deletes it; live keys
+  need `--live`; a flag it doesn't know is refused. By hand instead: the lists are `STRIPE_EVENTS` and `PAYPAL_EVENTS`. The CLI prints the new Stripe signing secret: run it in your own terminal, not where CI logs are kept.
 - Pass PayPal's real rates in `fees.paypal` once known.
 - Schedules: export `worker().schedules` and the three schedule callbacks, and register the webhooks again
   (`payment_method.detached` and `VAULT.PAYMENT-TOKEN.DELETED` are new in v0.6). Saving a PayPal account for recurring
@@ -916,7 +932,7 @@ refuses live ones.
 npm run release -- 0.8.0
 ```
 
-From a clean branch: builds, runs every check, commits the version bump, puts the tag on a commit
-just past it that adds `dist`, and pushes both. Branches never hold `dist`. Apps install the tag:
+From a clean `main` (any other branch is refused), after merging: builds, runs every check, commits the version bump,
+puts the tag on a commit just past it that adds `dist`, and pushes both or neither. Branches never hold `dist`. Apps install the tag:
 `npm install github:adamaviner/ed-payments#v0.8.0` (pnpm: `pnpm add github:adamaviner/ed-payments#v0.8.0`).
 After a release, update "Status" above and the tag in "Adopt in 5 steps".
