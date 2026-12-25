@@ -6,7 +6,7 @@
 //
 // The app gives the words (each tab's label, button and note, a hint such as what a bank account saves) and the look
 // (classNames over the library's defaults, the processors' frames styled from usePageTheme).
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react'
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery } from 'convex/react'
 import { ConvexError } from 'convex/values'
 import { quote, type QuoteInputs } from '../core/fees.js'
@@ -15,7 +15,7 @@ import type { BankVerification } from '../core/savedMethods.js'
 import type { OnPagePayment as OnPage, RetryStarted, StartedOnPage, StartedRedirect } from '../client/index.js'
 import { Fallback, useReportBusy, type Load } from './embedded.js'
 import { payerMessage } from './errors.js'
-import { navigateTo, useLatest, useOneAtATime } from './hooks.js'
+import { navigateTo, useHeld, useLatest, useOneAtATime } from './hooks.js'
 import { PaypalCaptureButton } from './paypalButtons.js'
 import { StripeOnPagePayment, StripeRetryPayment, WRONG_PROCESSOR, type RetryPaymentOutcome } from './stripe.js'
 import type { Payer, StripeAppearance } from './stripeElements.js'
@@ -113,7 +113,8 @@ interface Shared {
   link?: boolean
   /**
    * True from a press until it settles (the app's start, then Stripe's confirm or PayPal's approval and capture), false
-   * after: the app holds what would change the payment under it (the amount, the frequency) as the tabs are held.
+   * after: the app holds what would change the payment under it (the amount, the frequency) as the tabs are held. What
+   * it changes anyway (the amount, the tab, the rates) shows once the press ends, so the fields being paid with stay.
    */
   onBusy?: (busy: boolean) => void
   classNames?: OnPagePaymentClassNames
@@ -151,7 +152,7 @@ export interface RetryOnPagePaymentProps extends Shared {
     start: (a: { method: Method }) => Promise<RetryStarted>
     /** Stripe took it, or a bank payment is on its way. PayPal goes to the order's return page instead. */
     onPaid: (outcome: RetryPaymentOutcome) => void
-    /** Where Stripe sends the payer back should a method need a redirect (default: this page). */
+    /** Where Stripe sends the payer back should a method need a redirect, or when it can't be told whether they paid (default: this page, loaded again). */
     returnUrl?: string
   }
 }
@@ -213,8 +214,8 @@ const wordsFor = (w: QuotedWords, q: OnPageQuote | null): ReactNode => (typeof w
 /** Which of the panel's forms shows (the React key it has), so what a form reported is read only while that form shows. */
 const formOf = (method: Method, processor: Processor) => (method === 'paypal' ? 'paypal-button' : processor === 'paypal' ? 'paypal-card' : 'stripe')
 
-/** What the form showing last reported: how it loads, and whether a press is under way. */
-type Reported = { form: string; load: Load; busy: boolean }
+/** How the form showing last said it loads. */
+type Reported = { form: string; load: Load }
 
 const TAB = 'flex flex-1 flex-col items-center gap-0.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50'
 
@@ -234,7 +235,14 @@ function NewPicker({ props }: { props: NewOnPagePaymentProps }) {
   return <Picker props={props} inputs={inputs ?? null} />
 }
 
-function Picker({ props, inputs }: { props: OnPagePaymentProps; inputs: QuoteInputs | null }) {
+function Picker({ props: now, inputs: inputsNow }: { props: OnPagePaymentProps; inputs: QuoteInputs | null }) {
+  // The form whose press is under way. Its own, not whichever form shows: a payment in flight stays one.
+  const [pressed, setPressed] = useState<string | null>(null)
+  const busy = pressed !== null
+  // A press keeps the payment it was made for: a new amount, tab or processor would take its form away mid-payment.
+  const held = useHeld({ props: now, inputs: inputsNow }, busy)
+  const { inputs } = held
+  const props: OnPagePaymentProps = { ...held.props, disabled: now.disabled, navigate: now.navigate }
   const { classNames: c = {}, onMethodChange } = props
   const tabs = allowedTabs(props)
   const [chosen, setChosen] = useState<Method | undefined>(props.method)
@@ -246,16 +254,26 @@ function Picker({ props, inputs }: { props: OnPagePaymentProps; inputs: QuoteInp
   const processorOf = (m: Method): Processor => (m === 'card' ? (props.retry ? 'stripe' : cardProcessor) : m === 'ach' ? 'stripe' : 'paypal')
   const form = tab ? formOf(tab.method, processorOf(tab.method)) : null
   // A form that never reported (a note in its place, a form not shown yet) is loading and idle, whatever the last one said.
-  const mine = reported?.form === form ? reported : null
-  const busy = mine?.busy ?? false
-  useReportBusy(busy, props.onBusy)
+  const load = reported?.form === form ? reported.load : 'loading'
+  useReportBusy(busy, now.onBusy)
+  // Taken off the page during a press, the picker has no state left to tell its end with: the form's word goes straight on.
+  const gone = useRef(false)
+  const onBusy = useLatest(now.onBusy)
+  useLayoutEffect(() => {
+    gone.current = false
+    return () => {
+      gone.current = true
+    }
+  }, [])
   if (!tab || !form) return null
   const method = tab.method
   const processor = processorOf(method)
-  const load = mine?.load ?? 'loading'
   const report = {
-    onLoad: (l: Load) => setReported((r) => ({ form, load: l, busy: r?.form === form && r.busy })),
-    onBusy: (b: boolean) => setReported((r) => ({ form, load: r?.form === form ? r.load : 'loading', busy: b })),
+    onLoad: (l: Load) => setReported({ form, load: l }),
+    onBusy: (b: boolean) => {
+      setPressed((p) => (b ? form : p === form ? null : p))
+      if (gone.current) onBusy.current?.(b)
+    },
   }
   const quoted = tabQuote(props, inputs, method, processor)
   const choose = (m: Method) => {
@@ -426,6 +444,7 @@ function RetryPanel({ p, tab, label, onLoad, onBusy }: { p: RetryOnPagePaymentPr
       appearance={p.appearance}
       link={p.link}
       returnUrl={p.retry.returnUrl}
+      navigate={p.navigate}
       onLoad={onLoad}
       onBusy={onBusy}
     />

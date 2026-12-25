@@ -73,6 +73,9 @@ export const malformedWebhookId = (value: string) =>
     { status: 400 },
   )
 
+/** A capture's status as Transaction Search codes it. */
+const SEARCH_STATUS: Partial<Record<PaypalCapture['status'], string>> = { DECLINED: 'D', FAILED: 'D', PENDING: 'P', REFUNDED: 'V' }
+
 const issue = (status: number, name: string, issueName: string, description: string) => Response.json({ name, details: [{ issue: issueName, description }], message: description }, { status })
 
 export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', search = false, webhookId = 'WHFAKE', fallback }: FakePaypalOptions = {}) {
@@ -86,6 +89,8 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
   let n = 0
   let tokens = 0
   let captureOutcome: PaypalCapture['status'] = 'COMPLETED'
+  /** How the next refunds come back: completed at once, pending or failed. */
+  let refundOutcome: PaypalRefund['status'] = 'COMPLETED'
   let declineNext = false
   /** How the next method saved with a purchase behaves when charged later. */
   let nextSavedBehaviour: VaultBehaviour = 'ok'
@@ -183,7 +188,8 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
     const replayed = requestId ? replies.get(requestId) : undefined
     if (replayed) return ok(replayed.reply, replayed.status)
     const remember = (reply: unknown, status = 201) => {
-      if (requestId) replies.set(requestId, { status, reply })
+      // As it was then: what happens to the refund or order afterwards doesn't show in a replay.
+      if (requestId) replies.set(requestId, { status, reply: structuredClone(reply) })
       return ok(reply, status)
     }
     const path = url.pathname.split('/').filter(Boolean)
@@ -356,7 +362,7 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
       const cents = b.amount ? (decimalToCents(b.amount.value) ?? 0) : o.amountCents - refundedOf(o.capture.id)
       if (cents > o.amountCents - refundedOf(o.capture.id))
         return issue(422, 'UNPROCESSABLE_ENTITY', 'REFUND_AMOUNT_EXCEEDED', 'The refund amount must be less than or equal to the capture amount that has not yet been refunded.')
-      return remember(refundJson(makeRefund(o.capture.id, cents, b.custom_id)))
+      return remember(refundJson(makeRefund(o.capture.id, cents, b.custom_id, refundOutcome)))
     }
     if (path[1] === 'payments' && path[2] === 'refunds' && path[3]) {
       const r = refunds.get(path[3])
@@ -389,7 +395,8 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
                   custom_field: o.customId,
                   transaction_initiation_date: paypalDate(o.createdAt),
                   transaction_amount: { currency_code: 'USD', value: centsToDecimal(o.amountCents) },
-                  transaction_status: 'S',
+                  // As PayPal's codes read: D denied, P pending, S completed (still S once refunded in part), V fully given back.
+                  transaction_status: SEARCH_STATUS[o.capture.status] ?? 'S',
                   transaction_event_code: 'T0006',
                 },
               },
@@ -438,9 +445,15 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
       captureId,
     }
     refunds.set(r.id, r)
-    const o = [...orders.values()].find((x) => x.capture?.id === captureId)
-    if (o?.capture) o.capture.status = refundedOf(captureId) >= o.amountCents ? 'REFUNDED' : 'PARTIALLY_REFUNDED'
+    showRefunds(captureId)
     return r
+  }
+
+  /** The capture's status after its refunds; one whose only refunds failed is COMPLETED again. */
+  function showRefunds(captureId: string) {
+    const o = [...orders.values()].find((x) => x.capture?.id === captureId)
+    const refunded = refundedOf(captureId)
+    if (o?.capture) o.capture.status = refunded >= o.amountCents ? 'REFUNDED' : refunded ? 'PARTIALLY_REFUNDED' : 'COMPLETED'
   }
 
   /** A refund as PayPal shows it, without the capture id the fake keeps beside it. */
@@ -491,6 +504,17 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
     /** Captures made after this come back with this status (DECLINED, PENDING). */
     capturesCome(status: PaypalCapture['status']) {
       captureOutcome = status
+    },
+    /** How refunds asked for after this come back. */
+    refundsCome(status: PaypalRefund['status']) {
+      refundOutcome = status
+    },
+    /** A pending refund completes or fails at PayPal, with no webhook. */
+    refundBecomes(refundId: string, status: PaypalRefund['status']) {
+      const r = refunds.get(refundId)
+      if (!r) throw new Error(`fakePaypal: no refund ${refundId}`)
+      r.status = status
+      showRefunds(r.captureId)
     },
     /**
      * The next capture is refused with INSTRUMENT_DECLINED (422), as PayPal answers when the card or
@@ -638,8 +662,8 @@ export function fakePaypal({ apiBase = 'https://api-m.sandbox.paypal.com', searc
     searchPageSize(n: number) {
       searchPageCap = n
     },
-    /** A pending capture completes or is declined at PayPal, with no webhook (send captureEvent for one). */
-    captureBecomes(id: string, status: 'COMPLETED' | 'DECLINED') {
+    /** A capture's status changes at PayPal (a pending one completes or is declined), with no webhook (send captureEvent for one). */
+    captureBecomes(id: string, status: 'COMPLETED' | 'DECLINED' | 'PENDING') {
       const x = order(id)
       if (!x.capture) throw new Error(`fakePaypal: order ${id} isn’t captured`)
       x.capture.status = status

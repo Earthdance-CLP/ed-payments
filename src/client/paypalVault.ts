@@ -24,7 +24,7 @@ import { ProcessorError, parseTag, tagFor, type Payer, type Ref } from '../core/
 import type { Checkout, Payments, RunActionCtx } from './index.js'
 import type { SavedMethod } from './saved.js'
 import { declineOf } from '../core/declines.js'
-import { serverErrorText } from './util.js'
+import { refusesRequest, serverErrorText } from './util.js'
 import { settlePaypalOrder } from './hostedSettle.js'
 
 const UNUSABLE = 'That payment method couldn’t be used. Please enter your details again.'
@@ -109,7 +109,8 @@ export async function savePaypalMethod(p: Payments, ctx: RunActionCtx, a: { owne
     try {
       setup = await paypal.getSetupToken(call, a.setupTokenId)
     } catch (err) {
-      if (err instanceof ProcessorError && err.status >= 400 && err.status < 500) throw new ConvexError(UNUSABLE)
+      // A refused token (401) goes on to withPaypal, which fetches another and asks again.
+      if (refusesRequest(err)) throw new ConvexError(UNUSABLE)
       throw err
     }
     if (setup.customer?.merchant_customer_id !== tag) throw new ConvexError(UNUSABLE)
@@ -326,6 +327,7 @@ export async function giveUpPaypalCharge(p: Payments, ctx: RunActionCtx, c: Chec
     if (now < sure)
       throw new ConvexError(`PayPal can take up to three hours to show a payment, and none shows for this charge yet. Give up on it after ${timeInNewYork(sure)} (New York time), or retry it.`)
   }
-  await ctx.runMutation(p.component.checkouts.settleFailed, { id: c.id, reason, now: Date.now() })
-  return { status: 'failed' }
+  const r = await ctx.runMutation(p.component.checkouts.settleFailed, { id: c.id, reason, now: Date.now() })
+  // Its webhook may have settled it while PayPal was being asked.
+  return { status: r.outcome === 'already_handled' ? r.status : 'failed' }
 }

@@ -363,6 +363,21 @@ describe('PayPal', () => {
     for (const s of signals) expect(s).toBeInstanceOf(AbortSignal)
   })
 
+  test('an answer that dies while its body is read is an unknown outcome, retryable, whatever its status', async () => {
+    const dying = (status: number) => new Response(new ReadableStream({ start: (c) => c.error(new DOMException('The operation timed out.', 'TimeoutError')) }), { status })
+    for (const status of [201, 500]) {
+      const err = await paypal
+        .captureOrder(
+          call(async () => dying(status)),
+          'O1',
+          'capture-k1',
+        )
+        .catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(ProcessorError)
+      expect(err).toMatchObject({ processor: 'paypal', status: 0, retryable: true })
+    }
+  })
+
   test('tokens: client credentials in, expiry out; a refusal is an error', async () => {
     const r = recorder(() => Response.json({ access_token: 'A', expires_in: 32_399 }))
     expect(await paypalToken({ clientId: 'id', clientSecret: 'secret', apiBase: 'https://api-m.sandbox.paypal.com' }, 1000, { fetch: r.fetch })).toEqual({ token: 'A', expiresAt: 1000 + 32_399_000 })

@@ -6,6 +6,7 @@ import { stripe } from '../core/stripe.js'
 import type { Checkout, Payments, RunQueryCtx, Who } from './index.js'
 import type { PaypalHistory } from './paypalHistory.js'
 import { giveUpPaypalCharge } from './paypalVault.js'
+import { cancel } from './hosted.js'
 import { findIntent, settleIntent } from './saved.js'
 
 const ref = v.object({ type: v.string(), id: v.string() })
@@ -228,7 +229,7 @@ function issuesAdmin<C extends GenericValidator>(p: Payments<C>) {
   }
 }
 
-/** One checkout, and the PayPal account's history for an email. */
+/** One checkout, giving up one that waits on micro-deposits, and the PayPal account's history for an email. */
 function checkoutsAdmin<C extends GenericValidator>(p: Payments<C>) {
   const c = p.component
   return {
@@ -239,6 +240,23 @@ function checkoutsAdmin<C extends GenericValidator>(p: Payments<C>) {
         await requester(p, ctx, a.auth)
         const x = await ctx.runQuery(c.checkouts.get, { id: a.checkoutId })
         return x && x.app === p.app ? { checkout: summary(x), lastError: x.lastError, refunds: await ctx.runQuery(c.refunds.forCheckout, { checkoutId: x.id }) } : null
+      },
+    }),
+
+    /**
+     * Gives up a payment waiting on micro-deposits (verifying), so its thing can be paid another way: canceled at Stripe,
+     * then closed (abandoned, on.abandoned told `cancelled`, lastError naming the admin). See Payments.cancel's `verifying`:
+     * one whose money has started to move is settled as that instead, and a Stripe that can't be reached refuses. Only one paid
+     * on the app's own page can be: Stripe won't cancel a Checkout Session's (refused, code 'not_cancelable'). Returns how it stands.
+     */
+    cancelVerifying: actionGeneric({
+      args: { auth, checkoutId: v.string() },
+      handler: async (ctx, a): Promise<{ status: string }> => {
+        const who = await admin(p, ctx, a.auth)
+        const x = await ctx.runQuery(c.checkouts.get, { id: a.checkoutId })
+        if (!x || x.app !== p.app) throw new ConvexError('There is no such payment.')
+        if (x.status !== 'verifying') throw new ConvexError(`This payment isn’t waiting on small deposits (it is ${x.status}).`)
+        return (await cancel(p, ctx, x.id, { verifying: true, by: who.name })) ?? { status: x.status }
       },
     }),
 
@@ -294,8 +312,14 @@ function chargesAdmin<C extends GenericValidator>(p: Payments<C>) {
         const pi = await findIntent(p, x)
         if (pi && (await settleIntent(p, ctx, x, pi))) return { status: (await ctx.runQuery(c.checkouts.get, { id: x.id }))?.status ?? x.status }
         if (pi && pi.status !== 'canceled') await stripe.cancelPaymentIntent(p.stripeKeys(), pi.id, { fetch: p.fetch })
-        await ctx.runMutation(c.checkouts.settleFailed, { id: x.id, reason: `Given up by ${who.name}: ${x.lastError ?? 'the charge didn’t complete'}`, processorCheckoutId: pi?.id, now: Date.now() })
-        return { status: 'failed' }
+        const r = await ctx.runMutation(c.checkouts.settleFailed, {
+          id: x.id,
+          reason: `Given up by ${who.name}: ${x.lastError ?? 'the charge didn’t complete'}`,
+          processorCheckoutId: pi?.id,
+          now: Date.now(),
+        })
+        // Its webhook may have settled it while Stripe was being asked.
+        return { status: r.outcome === 'already_handled' ? r.status : 'failed' }
       },
     }),
   }

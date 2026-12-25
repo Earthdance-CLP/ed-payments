@@ -9,7 +9,7 @@ The library abandons a checkout nobody paid (24 hours on the page, at Stripe's e
 
 ## Decision
 
-The library calls a new optional callback, `onAbandoned`, when it abandons a checkout; never for a `verifying` or `processing` one. ed-schedule marks the order `abandoned` (and deletes an unpaid donation) only when the abandoned checkout is the order's latest, so a press that replaced an earlier checkout doesn't abandon the order. A payment arriving for an abandoned order is refused, and the money goes to staff to refund.
+The library calls a new optional callback, `onAbandoned`, when it abandons a checkout; never for a `processing` one, and for a `verifying` one only when its payer or an admin gives it up (since 2026-12-24, ADR 0001). ed-schedule marks the order `abandoned` (and deletes an unpaid donation) only when the abandoned checkout is the order's latest, so a press that replaced an earlier checkout doesn't abandon the order. A payment arriving for an abandoned order is refused, and the money goes to staff to refund.
 
 ## Alternatives rejected
 

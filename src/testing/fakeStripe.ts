@@ -247,7 +247,8 @@ export function fakeStripe({ webhookSecret = FAKE_STRIPE_WEBHOOK_SECRET, fallbac
     }
     if (seen) return Response.json(seen.body, { status: seen.status })
     const answer = (status: number, body: unknown) => {
-      if (key) idempotent.set(key, { request, status, body })
+      // The answer as it was then: what happens to the object afterwards doesn't show in a replay.
+      if (key) idempotent.set(key, { request, status, body: structuredClone(body) })
       return Response.json(body, { status })
     }
     const remember = (body: unknown) => answer(200, body)
@@ -349,6 +350,12 @@ export function fakeStripe({ webhookSecret = FAKE_STRIPE_WEBHOOK_SECRET, fallbac
     if (path[1] === 'payment_intents' && path[2]) {
       const pi = paymentIntents.get(path[2])
       if (pi && method === 'GET') return ok(intentView(pi, expand))
+      if (method === 'POST' && path[3] === 'cancel' && [...sessions.values()].some((y) => y.s.payment_intent === path[2])) {
+        // Stripe's API reference: a Checkout Session's PaymentIntent can be canceled only in requires_capture (never here). The message is the fake's own.
+        return fail(400, {
+          error: { type: 'invalid_request_error', message: 'This PaymentIntent belongs to a Checkout Session, so it can’t be canceled directly. Expire the Checkout Session instead.' },
+        })
+      }
       if (pi && method === 'POST' && path[3] === 'cancel') {
         if (pi.status === 'succeeded' || pi.status === 'processing') {
           return fail(400, { error: { type: 'invalid_request_error', code: 'payment_intent_unexpected_state', message: `This PaymentIntent's status is ${pi.status}.` } })
@@ -524,6 +531,10 @@ export function fakeStripe({ webhookSecret = FAKE_STRIPE_WEBHOOK_SECRET, fallbac
     /** Stripe loses a PaymentIntent (for the comparison's "missing there"). */
     forgetIntent(id: string) {
       paymentIntents.delete(id)
+    },
+    /** Forgets the idempotency keys it would replay, as Stripe may after a day. */
+    forgetKeys() {
+      idempotent.clear()
     },
     /** How refunds made after this come back. */
     refundsCome(status: StripeRefund['status']) {

@@ -8,7 +8,7 @@
 // (`auth` is passed through to its authorize.admin query), router or bundler.
 export { PaymentsAdminPage, type PaymentsAdminPageProps, type PaymentsTab, type RefundQuestion } from './PaymentsAdminPage.js'
 export { checkoutReturnToken, useCheckoutReturn, type CheckoutReturn, type CheckoutReturnState, type Verification } from './useCheckoutReturn.js'
-export { CheckoutVerifying, VERIFYING_WORDS, type VerifyingWords } from './CheckoutVerifying.js'
+export { CheckoutVerifying, VERIFYING_WORDS, type GiveUpVerifying, type VerifyingWords } from './CheckoutVerifying.js'
 export { StripeEmbeddedCheckout, type Load, type StripeEmbeddedCheckoutProps } from './embedded.js'
 export { PAYPAL_DECLINED_NOTE, PaypalButtons, type PaypalButtonsProps } from './paypalButtons.js'
 export {
@@ -48,4 +48,17 @@ export { useStripeSetupReturn, type StripeSetupReturn } from './stripeSetupRetur
 export { usePageTheme, type PageColors, type PageTheme } from './theme.js'
 export { parseRefundAmount, refundableCents, type RefundAmount } from './refundAmount.js'
 export { adminMessage, errorMessage, payerMessage } from './errors.js'
-export type { CheckoutSummary, CompleteReturnRef, OpenRefund, PaymentIssue, PaymentRef, PaymentsAdminApi, PaymentsAuth, PaymentsPublicApi, PaypalHistoryLine, PaypalHistoryRef } from './types.js'
+export type {
+  CancelCheckoutRef,
+  CancelVerifyingRef,
+  CheckoutSummary,
+  CompleteReturnRef,
+  OpenRefund,
+  PaymentIssue,
+  PaymentRef,
+  PaymentsAdminApi,
+  PaymentsAuth,
+  PaymentsPublicApi,
+  PaypalHistoryLine,
+  PaypalHistoryRef,
+} from './types.js'

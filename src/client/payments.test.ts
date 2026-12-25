@@ -1741,7 +1741,7 @@ describe('payments waiting on micro-deposits (verifying)', () => {
     }
   })
 
-  test('a late payment on an expired checkout for the thing closes a hosted verifying one outside its chain and cancels the session’s PaymentIntent', async () => {
+  test('a late payment on an expired checkout for the thing closes a hosted verifying one outside its chain; Stripe can’t cancel a session’s PaymentIntent, so money that comes for it is owed back', async () => {
     const s = setup()
     const card = await s.stripeCheckout({ refId: 'v2' })
     await s.post('/stripe/webhook', await stripe.expire(card.sessionId))
@@ -1752,11 +1752,18 @@ describe('payments waiting on micro-deposits (verifying)', () => {
     await s.post('/stripe/webhook', await stripe.pay(card.sessionId))
     expect((await s.status(card.checkoutId)).status).toBe('paid')
     expect((await s.status(bank.checkoutId)).status).toBe('abandoned')
-    expect(stripe.intent(pi).status).toBe('canceled')
+    // Neither call could work, so neither is made; it isn't silent.
+    expect(stripe.calls.filter((c) => /\/(cancel|expire)$/.test(c.path))).toEqual([])
+    expect(console.warn).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`${bank.checkoutId} .*${pi} can still be confirmed at Stripe`)))
     await s.post('/stripe/webhook', await stripe.intentEvent(pi))
     expect((await s.status(bank.checkoutId)).status).toBe('abandoned')
     expect(await s.calls('onFailed')).toHaveLength(0)
     expect((await s.calls('onAbandoned')).map((c) => [c.args.checkoutId, c.args.reason])).toEqual([[card.checkoutId, 'expired']])
+    // The payer confirms the deposits after all: the session's own event brings the money.
+    await s.post('/stripe/webhook', await stripe.verifyMicrodeposits(pi))
+    await s.post('/stripe/webhook', await stripe.settleBank((await s.status(bank.checkoutId)).processorCheckoutId!, true))
+    expect((await s.status(bank.checkoutId)).status).toBe('refund_needed')
+    expect((await s.calls('onPaid')).map((c) => c.args.checkoutId)).toEqual([card.checkoutId])
   })
 
   test('without bankVerification an on-page bank payment stays instant-only', async () => {

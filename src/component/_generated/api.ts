@@ -17,6 +17,7 @@ import type * as issues from "../issues.js";
 import type * as lib from "../lib.js";
 import type * as limits from "../limits.js";
 import type * as maintenance from "../maintenance.js";
+import type * as refundMatch from "../refundMatch.js";
 import type * as refunds from "../refunds.js";
 import type * as scheduleHelpers from "../scheduleHelpers.js";
 import type * as scheduleMethod from "../scheduleMethod.js";
@@ -43,6 +44,7 @@ const fullApi: ApiFromModules<{
   lib: typeof lib;
   limits: typeof limits;
   maintenance: typeof maintenance;
+  refundMatch: typeof refundMatch;
   refunds: typeof refunds;
   scheduleHelpers: typeof scheduleHelpers;
   scheduleMethod: typeof scheduleMethod;

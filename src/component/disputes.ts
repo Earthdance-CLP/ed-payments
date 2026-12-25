@@ -33,7 +33,9 @@ export const record = mutation({
       .withIndex('by_disputeId', (q) => q.eq('processor', a.processor).eq('disputeId', a.disputeId))
       .first()
     const status = a.status === 'opened' ? ('open' as const) : a.lost ? ('lost' as const) : ('won' as const)
-    // A late "opened" for a dispute already closed (webhooks out of order) changes nothing.
+    // A late "opened" for a dispute already closed (webhooks out of order) changes nothing: its issue would never be
+    // resolved, and the app would think it open. Neither processor opens a closed dispute again as a new "created".
+    if (row && row.status !== 'open' && status === 'open') return 'recorded'
     if (!row) {
       await ctx.db.insert('disputes', {
         checkoutId: c._id,

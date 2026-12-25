@@ -18,5 +18,6 @@ export const {
   resolveIssue,
   retryCharge,
   giveUpCharge,
+  cancelVerifying,
   paypalHistory,
 } = payments.adminApi({ skipApproval: true })

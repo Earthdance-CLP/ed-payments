@@ -9,7 +9,7 @@ import { onPagePaymentElementsOptions, phoneForStripe, retryPaymentElementsOptio
 import { useStripeSetupReturn } from './stripeSetupReturn.js'
 import type { OnPagePayment } from '../client/index.js'
 
-type StripeError = { message: string; type?: string; payment_intent?: { id: string; status: string } }
+type StripeError = { message: string; type?: string; code?: string; payment_intent?: { id: string; status: string; client_secret?: string } }
 type Made = {
   key: string
   options: Record<string, unknown>
@@ -33,7 +33,13 @@ let updateWith: ((o: unknown) => Promise<void> | void) | null
 const confirmSetup =
   vi.fn<(o: { clientSecret: string; redirect: string; confirmParams: { return_url: string } }) => Promise<{ error?: StripeError; setupIntent?: { status: string; payment_method: string } }>>()
 const confirmPayment =
-  vi.fn<(o: { clientSecret: string; redirect: string; confirmParams: Record<string, unknown> }) => Promise<{ error?: StripeError; paymentIntent?: { id?: string; status: string } }>>()
+  vi.fn<
+    (o: {
+      clientSecret: string
+      redirect: string
+      confirmParams: Record<string, unknown>
+    }) => Promise<{ error?: StripeError; paymentIntent?: { id?: string; status: string; next_action?: { type: string } } }>
+  >()
 const retrieveSetupIntent = vi.fn<(secret: string) => Promise<{ error?: StripeError; setupIntent?: { status: string; payment_method: string | null } }>>()
 
 async function finishScript(outcome: 'load' | 'error' = 'load') {
@@ -321,6 +327,96 @@ test('retry: the form leaves a redirect’s return to the page (checkoutReturnTo
   expect(onPaid).not.toHaveBeenCalled()
 })
 
+test('retry: a lost connection is not a decline: the payer goes to the return page with the PaymentIntent, and no press pays again', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  // As Stripe.js answers when it couldn't reach Stripe: no response, so no payment_intent.
+  confirmPayment.mockResolvedValueOnce({ error: { type: 'api_connection_error', message: 'Network error' } })
+  const onPaid = vi.fn()
+  const navigate = vi.fn()
+  const createPayment = vi.fn(() => Promise.resolve('pi_1_secret_x'))
+  render(
+    <StripeRetryPayment publishableKey="pk_test_1" amountCents={500} createPayment={createPayment} onPaid={onPaid} returnUrl="https://app.example.org/bids/b1" navigate={navigate} submitLabel="Pay" />,
+  )
+  const button = await ready('Pay')
+  await press(button)
+  expect(navigate).toHaveBeenCalledWith('https://app.example.org/bids/b1?payment_intent=pi_1')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(onPaid).not.toHaveBeenCalled()
+  await press(button)
+  expect(createPayment).toHaveBeenCalledTimes(1)
+})
+
+/** How Stripe.js answers a 3-D Secure check the payer failed or closed: not a card_error, and the PaymentIntent asks for a method again. */
+const failed3ds: StripeError = {
+  type: 'invalid_request_error',
+  code: 'payment_intent_authentication_failure',
+  message: 'We are unable to authenticate your payment method.',
+}
+
+test.each([
+  ['by its code', failed3ds],
+  ['by the PaymentIntent asking for a method again', { ...failed3ds, code: undefined, payment_intent: { id: 'pi_1', status: 'requires_payment_method' } }],
+])('retry: a failed 3-D Secure check (%s) is the payer’s to fix: Stripe’s sentence is said and they can pay again', async (_how, error) => {
+  confirmPayment.mockResolvedValueOnce({ error })
+  const onPaid = vi.fn()
+  const navigate = vi.fn()
+  render(
+    <StripeRetryPayment
+      publishableKey="pk_test_1"
+      amountCents={500}
+      createPayment={() => Promise.resolve('pi_1_secret_x')}
+      onPaid={onPaid}
+      returnUrl="https://app.example.org/bids/b1"
+      navigate={navigate}
+      submitLabel="Pay"
+    />,
+  )
+  const button = await ready('Pay')
+  await press(button)
+  expect(screen.getByRole('alert').textContent).toBe('We are unable to authenticate your payment method.')
+  expect(navigate).not.toHaveBeenCalled()
+  await press(button)
+  expect(onPaid).toHaveBeenCalledWith('succeeded')
+})
+
+test('retry: with no returnUrl, a payment whose outcome isn’t known loads this page again with the PaymentIntent', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+  confirmPayment.mockResolvedValueOnce({ error: { type: 'api_connection_error', message: 'Network error' } })
+  const navigate = vi.fn()
+  window.history.replaceState(null, '', '/bids/b1?tab=pay')
+  render(<StripeRetryPayment publishableKey="pk_test_1" amountCents={500} createPayment={() => Promise.resolve('pi_1_secret_x')} onPaid={() => {}} navigate={navigate} submitLabel="Pay" />)
+  await press(await ready('Pay'))
+  expect(assign).toHaveBeenCalledTimes(1)
+  const to = new URL(String(assign.mock.calls[0][0]))
+  expect(to.pathname + to.search).toBe('/bids/b1?tab=pay&payment_intent=pi_1')
+  // The app's router might change only the address, which this page read when it loaded.
+  expect(navigate).not.toHaveBeenCalled()
+})
+
+test('retry: a bank account typed in, waiting on micro-deposits, goes to the return page: neither paid nor refused', async () => {
+  confirmPayment.mockResolvedValueOnce({ paymentIntent: { id: 'pi_1', status: 'requires_action', next_action: { type: 'verify_with_microdeposits' } } })
+  const onPaid = vi.fn()
+  const navigate = vi.fn()
+  render(
+    <StripeRetryPayment
+      publishableKey="pk_test_1"
+      amountCents={500}
+      createPayment={() => Promise.resolve('pi_1_secret_x')}
+      onPaid={onPaid}
+      returnUrl="https://app.example.org/bids/b1"
+      navigate={navigate}
+      submitLabel="Pay"
+    />,
+  )
+  const button = await ready('Pay')
+  await press(button)
+  expect(navigate).toHaveBeenCalledWith('https://app.example.org/bids/b1?payment_intent=pi_1')
+  expect(onPaid).not.toHaveBeenCalled()
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(button.hasAttribute('disabled')).toBe(true)
+})
+
 const stripeOnPage = (n: number): OnPagePayment => ({ processor: 'stripe', clientSecret: `pi_${n}_secret_x`, returnUrl: 'https://app.example.org/donate/thanks' })
 
 test('on-page: the form shows for the amount with nothing started, the payer’s name and email not asked for again', async () => {
@@ -536,6 +632,67 @@ test('on-page: a confirm error that isn’t the payer’s to fix (a lost connect
   expect(screen.queryByRole('alert')).toBeNull()
   await press(button)
   expect(start).toHaveBeenCalledTimes(1)
+})
+
+test.each([
+  ['by its code', failed3ds],
+  ['by the PaymentIntent asking for a method again', { ...failed3ds, code: undefined, payment_intent: { id: 'pi_1', status: 'requires_payment_method' } }],
+])('on-page: a failed 3-D Secure check (%s) is the payer’s to fix: Stripe’s sentence is said and they can pay again', async (_how, error) => {
+  confirmPayment.mockResolvedValueOnce({ error })
+  const navigate = vi.fn()
+  const start = vi.fn(() => Promise.resolve(stripeOnPage(1)))
+  render(<StripeOnPagePayment publishableKey="pk_test_1" amountCents={2_500} start={start} submitLabel="Give $25" navigate={navigate} />)
+  const button = await ready('Give $25')
+  await press(button)
+  expect(screen.getByRole('alert').textContent).toBe('We are unable to authenticate your payment method.')
+  expect(navigate).not.toHaveBeenCalled()
+  await press(button)
+  expect(start).toHaveBeenCalledTimes(2)
+})
+
+test('a confirm error is logged by its type, code and message only: the PaymentIntent in it carries its client secret', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  confirmPayment.mockResolvedValueOnce({
+    error: { type: 'invalid_request_error', code: 'payment_intent_unexpected_state', message: 'Already paid.', payment_intent: { id: 'pi_1', status: 'succeeded', client_secret: 'pi_1_secret_x' } },
+  })
+  render(<StripeOnPagePayment publishableKey="pk_test_1" amountCents={2_500} start={() => Promise.resolve(stripeOnPage(1))} submitLabel="Give $25" navigate={() => {}} />)
+  await press(await ready('Give $25'))
+  expect(warn).toHaveBeenCalledWith(expect.any(String), { type: 'invalid_request_error', code: 'payment_intent_unexpected_state', message: 'Already paid.' })
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('secret')
+})
+
+test('on-page: a lost connection whose error names no PaymentIntent still reaches the return page with it, from the client secret', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  confirmPayment.mockResolvedValueOnce({ error: { type: 'api_connection_error', message: 'Network error' } })
+  const navigate = vi.fn()
+  render(<StripeOnPagePayment publishableKey="pk_test_1" amountCents={2_500} start={() => Promise.resolve(stripeOnPage(7))} submitLabel="Give $25" navigate={navigate} />)
+  await press(await ready('Give $25'))
+  expect(navigate).toHaveBeenCalledWith('https://app.example.org/donate/thanks?payment_intent=pi_7')
+})
+
+test('on-page: an amount changed during a press waits for it, so the form stays what the payment was made for', async () => {
+  let confirmed: (r: { error?: StripeError }) => void = () => {}
+  confirmPayment.mockImplementation(() => new Promise((resolve) => (confirmed = resolve)))
+  const props = { publishableKey: 'pk_test_1', start: () => Promise.resolve(stripeOnPage(1)), submitLabel: 'Give' }
+  const { rerender } = render(<StripeOnPagePayment {...props} amountCents={2_500} />)
+  await press(await ready('Give'))
+  rerender(<StripeOnPagePayment {...props} amountCents={5_000} />)
+  expect(made[0].updates).toEqual([])
+  await act(async () => confirmed({ error: { type: 'card_error', message: 'Your card was declined.' } }))
+  expect(made[0].updates).toEqual([{ amount: 5_000 }])
+})
+
+test('on-page: a form taken away during a press says it is over (onBusy false) only once Stripe has answered', async () => {
+  let confirmed: (r: { error?: StripeError }) => void = () => {}
+  confirmPayment.mockImplementation(() => new Promise((resolve) => (confirmed = resolve)))
+  const onBusy = vi.fn()
+  const { unmount } = render(<StripeOnPagePayment publishableKey="pk_test_1" amountCents={2_500} start={() => Promise.resolve(stripeOnPage(1))} submitLabel="Give $25" onBusy={onBusy} />)
+  await press(await ready('Give $25'))
+  unmount()
+  await act(async () => {})
+  expect(onBusy).toHaveBeenLastCalledWith(true)
+  await act(async () => confirmed({ error: { type: 'card_error', message: 'Your card was declined.' } }))
+  expect(onBusy).toHaveBeenLastCalledWith(false)
 })
 
 test('on-page: a start that made the payment for PayPal is refused before Stripe confirms anything', async () => {

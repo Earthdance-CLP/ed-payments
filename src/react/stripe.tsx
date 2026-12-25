@@ -12,7 +12,7 @@
 // see it if the page could still show the form, which a page for an already paid payment can't.
 import { ConvexError } from 'convex/values'
 import { type ReactNode, type RefObject, useRef, useState } from 'react'
-import { useReportBusy, useReportLoad, type Load } from './embedded.js'
+import { useReportLoad, useReportPress, type Load } from './embedded.js'
 import { payerMessage } from './errors.js'
 import type { BankVerification } from '../core/savedMethods.js'
 import { navigateTo, useLatest, useOneAtATime } from './hooks.js'
@@ -47,6 +47,13 @@ function LoadNote({ load, waiting = false }: { load: Load; waiting?: boolean }) 
 /** Stripe's error types that are the payer's to fix on the form (https://docs.stripe.com/api/errors#errors-type). */
 const PAYERS_TO_FIX: ReadonlySet<string> = new Set(['card_error', 'validation_error'])
 
+/**
+ * Whether the payer can put a confirm's error right and pay again here. A 3-D Secure check failed or closed is an
+ * invalid_request_error, so its code tells it. A PaymentIntent back at requires_payment_method had its attempt fail
+ * (https://docs.stripe.com/payments/paymentintents/lifecycle); one whose money is on its way is processing, never that.
+ */
+const payersToFix = (e: StripeError) => PAYERS_TO_FIX.has(e.type ?? '') || e.code === 'payment_intent_authentication_failure' || e.payment_intent?.status === 'requires_payment_method'
+
 /** Stripe's message for a problem it reports, else `fallback`. */
 class Refused extends Error {}
 const refused = (error: StripeError | undefined, fallback: string): never => {
@@ -58,7 +65,7 @@ const refused = (error: StripeError | undefined, fallback: string): never => {
  * ConvexError's for the app's, else `fallback`. A press does nothing before the form is ready, when not `ready`, or once `done()`.
  */
 function usePress(fallback: string, done: () => boolean = () => false) {
-  const { busy, run } = useOneAtATime()
+  const { busy, run, inFlight } = useOneAtATime()
   const [error, setError] = useState<string | null>(null)
   const press = (form: RefObject<Form | null>, act: (f: Form) => Promise<void>, ready = true) =>
     run(async () => {
@@ -71,7 +78,7 @@ function usePress(fallback: string, done: () => boolean = () => false) {
         setError(err instanceof Refused ? err.message : payerMessage(err, fallback))
       }
     })
-  return { busy, error, press }
+  return { busy, error, press, inFlight }
 }
 
 /** The element's box with its loading note, the app's note, the press's error and the one button. */
@@ -219,6 +226,37 @@ export type RetryPaymentOutcome = 'succeeded' | 'processing'
 
 const outcomeOf = (pi: PaymentIntent | undefined): RetryPaymentOutcome | null => (pi?.status === 'succeeded' || pi?.status === 'processing' ? pi.status : null)
 
+/** A bank account typed in rather than connected: nothing is paid yet, and the return page says the payer has two small deposits to confirm. */
+const waitsOnMicrodeposits = (pi: PaymentIntent | undefined) => pi?.status === 'requires_action' && pi.next_action?.type === 'verify_with_microdeposits'
+
+/**
+ * Confirms a payment with the fields as the payer filled them in: a new one or a retry, by one rule. Only the payer's own
+ * problem (a declined card, a field Stripe refused, a failed 3-D Secure check) is Refused, keeping them here to try again. Anything else may have
+ * reached Stripe (a lost connection, an intent already paid), so its outcome is null, as is one waiting on
+ * micro-deposits: the return page asks the server how it stands. The id comes from the client secret
+ * ("pi_…_secret_…") when Stripe names none: an error for a request that got no answer carries no PaymentIntent.
+ */
+async function confirmForm({ stripe, elements }: Form, clientSecret: string, returnUrl: string, billing: Payer | undefined): Promise<{ intentId: string; outcome: RetryPaymentOutcome | null }> {
+  const { error, paymentIntent } = await stripe.confirmPayment({
+    elements,
+    clientSecret,
+    redirect: 'if_required',
+    confirmParams: { return_url: returnUrl, ...billingFor(billing) },
+  })
+  const outcome = outcomeOf(paymentIntent)
+  if (error ? payersToFix(error) : !outcome && !waitsOnMicrodeposits(paymentIntent)) refused(error, 'The payment didn’t go through. Please try again.')
+  // Not the whole error: the PaymentIntent in it carries its client secret.
+  if (error) console.warn('payments: Stripe’s confirm answered an error that isn’t a decline; the return page asks how it stands:', { type: error.type, code: error.code, message: error.message })
+  return { intentId: paymentIntent?.id ?? error?.payment_intent?.id ?? clientSecret.split('_secret_')[0], outcome }
+}
+
+/** Stripe's return address with the PaymentIntent added, as Stripe adds it after a redirect, so one return page serves both. */
+const withPaymentIntent = (returnUrl: string, intentId: string) => {
+  const url = new URL(returnUrl, window.location.href)
+  url.searchParams.set('payment_intent', intentId)
+  return url.toString()
+}
+
 export interface StripeRetryPaymentProps {
   /** The app's Stripe publishable key, the same account as its secret key. */
   publishableKey: string
@@ -246,10 +284,13 @@ export interface StripeRetryPaymentProps {
   link?: boolean
   /**
    * Where Stripe sends the buyer back should a method need a redirect (default: this page), with
-   * ?payment_intent= added. That page shows the outcome with checkoutReturnToken and useCheckoutReturn,
+   * ?payment_intent= added; the form goes there itself when it can't tell whether the payment went through (a lost
+   * connection). That page shows the outcome with checkoutReturnToken and useCheckoutReturn,
    * not this form, which doesn't read the address.
    */
   returnUrl?: string
+  /** Goes to `returnUrl`. Default, and always when no returnUrl is given: a full page load. */
+  navigate?: (url: string) => void
   /** How Stripe.js and the form are loading ('slow' or 'failed': the payer may need another way to pay). */
   onLoad?: (load: Load) => void
   /** True while a press is under way. */
@@ -270,6 +311,7 @@ export function StripeRetryPayment({
   appearance,
   link,
   returnUrl,
+  navigate,
   onLoad,
   onBusy,
   className,
@@ -278,30 +320,22 @@ export function StripeRetryPayment({
   const paidRef = useRef(false)
   const [paid, setPaid] = useState(false)
   const element = usePaymentElement({ publishableKey, options: retryPaymentElementsOptions(amountCents), appearance, element: elementOptionsFor(payer, link), payer })
-  const { busy, error, press } = usePress('The payment couldn’t be started. Please try again.', () => paidRef.current)
+  const { busy, error, press, inFlight } = usePress('The payment couldn’t be started. Please try again.', () => paidRef.current)
   useReportLoad(element.load, onLoad)
-  useReportBusy(busy, onBusy)
-  const latest = useLatest({ createPayment, onPaid, payer })
+  useReportPress(busy, onBusy, inFlight)
+  const latest = useLatest({ createPayment, onPaid, payer, navigate })
 
-  const settle = (pi: PaymentIntent | undefined) => {
-    const outcome = outcomeOf(pi) ?? refused(undefined, 'The payment didn’t go through. Please try again.')
-    paidRef.current = true
-    setPaid(true)
-    latest.current.onPaid(outcome)
-  }
-
-  const pay = async ({ stripe, elements }: Form) => {
-    const checked = await elements.submit()
+  const pay = async (f: Form) => {
+    const checked = await f.elements.submit()
     if (checked.error) refused(checked.error, 'Check the payment details.')
     const clientSecret = await latest.current.createPayment()
-    const { error: stripeError, paymentIntent } = await stripe.confirmPayment({
-      elements,
-      clientSecret,
-      redirect: 'if_required',
-      confirmParams: { return_url: returnTo(returnUrl), ...billingFor(latest.current.payer) },
-    })
-    if (stripeError) refused(stripeError, 'The payment didn’t go through. Please try again.')
-    settle(paymentIntent)
+    const back = returnTo(returnUrl)
+    const { intentId, outcome } = await confirmForm(f, clientSecret, back, latest.current.payer)
+    paidRef.current = true
+    setPaid(true)
+    if (outcome) return latest.current.onPaid(outcome)
+    // Back to this same page the app's router may change only the address, and the page read it when it loaded.
+    navigateTo(returnUrl ? latest.current.navigate : undefined, withPaymentIntent(back, intentId))
   }
 
   return (
@@ -318,14 +352,6 @@ export function StripeRetryPayment({
       className={className}
     />
   )
-}
-
-/** Stripe's return address with the PaymentIntent added, as Stripe adds it after a redirect, so one return page serves both. */
-const withPaymentIntent = (returnUrl: string, pi: PaymentIntent | undefined) => {
-  if (!pi?.id) return returnUrl
-  const url = new URL(returnUrl, window.location.href)
-  url.searchParams.set('payment_intent', pi.id)
-  return url.toString()
 }
 
 export interface StripeOnPagePaymentProps {
@@ -384,28 +410,6 @@ export interface StripeOnPagePaymentProps {
 /** Said when the app's start made the payment for the other processor's fields (the app's choice changed under the form). */
 export const WRONG_PROCESSOR = 'This payment can’t be paid here. Reload the page and try again.'
 
-/** A bank account typed in rather than connected: nothing is paid yet, and the return page says the payer has two small deposits to confirm. */
-const waitsOnMicrodeposits = (pi: PaymentIntent | undefined) => pi?.status === 'requires_action' && pi.next_action?.type === 'verify_with_microdeposits'
-
-/**
- * Confirms a new payment the app's start made, with the fields as the payer filled them in. Only the payer's own problem
- * (a declined card, a field Stripe refused) is Refused, keeping them here to try again. Anything else may have reached
- * Stripe (a lost connection, an intent already paid): it gives the PaymentIntent it can name, and the return page asks the
- * server how it stands.
- */
-async function confirmOnPage({ stripe, elements }: Form, onPage: Extract<OnPagePayment, { processor: 'stripe' }>, billing: Payer | undefined): Promise<PaymentIntent | undefined> {
-  const { error: stripeError, paymentIntent } = await stripe.confirmPayment({
-    elements,
-    clientSecret: onPage.clientSecret,
-    redirect: 'if_required',
-    confirmParams: { return_url: onPage.returnUrl, ...billingFor(billing) },
-  })
-  if (stripeError && PAYERS_TO_FIX.has(stripeError.type ?? '')) refused(stripeError, 'The payment didn’t go through. Please try again.')
-  if (!stripeError && !outcomeOf(paymentIntent) && !waitsOnMicrodeposits(paymentIntent)) refused(undefined, 'The payment didn’t go through. Please try again.')
-  if (stripeError) console.warn('payments: Stripe’s confirm answered an error that isn’t a decline; the return page asks how it stands:', stripeError)
-  return paymentIntent ?? (stripeError?.payment_intent?.id ? { id: stripeError.payment_intent.id, status: '' } : undefined)
-}
-
 /**
  * Stripe's Payment Element for a new payment on the app's own page, with one button. Nothing is made at Stripe until
  * the press: then the fields are checked, the app's start makes the PaymentIntent, and Stripe confirms it here (a
@@ -431,7 +435,7 @@ export function StripeOnPagePayment({
 }: StripeOnPagePaymentProps) {
   const paidRef = useRef(false)
   const [paid, setPaid] = useState(false)
-  const { busy, error, press } = usePress('The payment couldn’t be started. Please try again.', () => paidRef.current)
+  const { busy, error, press, inFlight } = usePress('The payment couldn’t be started. Please try again.', () => paidRef.current)
   const element = usePaymentElement({
     publishableKey,
     options: onPagePaymentElementsOptions(amountCents, { saveForLater, methods, bankVerification }),
@@ -442,7 +446,7 @@ export function StripeOnPagePayment({
     hold: busy,
   })
   useReportLoad(element.load, onLoad)
-  useReportBusy(busy, onBusy)
+  useReportPress(busy, onBusy, inFlight)
   const latest = useLatest({ start, payer, navigate })
 
   const pay = async (f: Form) => {
@@ -453,10 +457,10 @@ export function StripeOnPagePayment({
     if (checked.error) refused(checked.error, 'Check the payment details.')
     const onPage = await startPressed()
     if (onPage.processor !== 'stripe') throw new ConvexError(WRONG_PROCESSOR)
-    const paymentIntent = await confirmOnPage(f, onPage, billing)
+    const { intentId } = await confirmForm(f, onPage.clientSecret, onPage.returnUrl, billing)
     paidRef.current = true
     setPaid(true)
-    navigateTo(latest.current.navigate, withPaymentIntent(onPage.returnUrl, paymentIntent))
+    navigateTo(latest.current.navigate, withPaymentIntent(onPage.returnUrl, intentId))
   }
 
   return (

@@ -1,28 +1,16 @@
 #!/usr/bin/env node
 // npx ed-payments webhooks --stripe <url> | --paypal <url> [--env-file .env.local] [--extra-events a,b] [--dry-run] [--remove] [--live]
 //
-// Registers the app's webhook at the processor with exactly the events the library handles (or
-// updates one already at that address, or removes it). Keys come from the environment or the env
+// Registers the app's webhook at the processor with the events the library handles and --extra-events (or
+// updates one already at that address, or removes it). Without --extra-events, others already on that webhook
+// are kept; with it, they are set to those (--extra-events '' for none). Keys come from the environment or the env
 // file: STRIPE_SECRET_KEY; PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET, PAYPAL_API_BASE. Live keys need --live.
 import { readFileSync } from 'node:fs'
 import { PAYPAL_LIVE_API, PAYPAL_SANDBOX_API } from '../core/paypal.js'
+import { parseFlags, type Flags } from './flags.js'
 import { paypalWebhook, stripeWebhook, type WebhookResult } from './webhooks.js'
 
 const USAGE = 'Usage: npx ed-payments webhooks (--stripe <url> | --paypal <url>) [--env-file <file>] [--extra-events a,b] [--dry-run] [--remove] [--live]'
-
-function parse(argv: string[]) {
-  const flags = new Map<string, string | true>()
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
-    if (!a.startsWith('--')) continue
-    const next = argv[i + 1]
-    if (next !== undefined && !next.startsWith('--')) {
-      flags.set(a.slice(2), next)
-      i++
-    } else flags.set(a.slice(2), true)
-  }
-  return flags
-}
 
 function readEnvFile(file: string): Record<string, string> {
   return Object.fromEntries(
@@ -34,19 +22,23 @@ function readEnvFile(file: string): Record<string, string> {
   )
 }
 
-const str = (x: string | true | undefined) => (typeof x === 'string' ? x : undefined)
-
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv
-  const flags = parse(rest)
   if (command !== 'webhooks') {
     console.error(USAGE)
     return 2
   }
-  const envFile = str(flags.get('env-file'))
+  let flags: Flags
+  try {
+    flags = parseFlags(rest)
+  } catch (err) {
+    console.error(`${err instanceof Error ? err.message : String(err)}\n${USAGE}`)
+    return 2
+  }
+  const envFile = flags['env-file']
   const env: Record<string, string | undefined> = { ...process.env, ...(envFile ? readEnvFile(envFile) : {}) }
-  const stripeUrl = str(flags.get('stripe'))
-  const paypalUrl = str(flags.get('paypal'))
+  const stripeUrl = flags.stripe
+  const paypalUrl = flags.paypal
   const url = stripeUrl ?? paypalUrl
   if (!url || (stripeUrl && paypalUrl) || !/^https:\/\//.test(url)) {
     console.error(`${USAGE}\nGive one https:// address, e.g. https://<deployment>.convex.site/stripe/webhook.`)
@@ -55,13 +47,13 @@ async function main(argv: string[]): Promise<number> {
   const run = {
     url,
     fetch: (input: string, init?: RequestInit) => fetch(input, init),
-    extraEvents: str(flags.get('extra-events'))
+    extraEvents: flags['extra-events']
       ?.split(',')
       .map((e) => e.trim())
       .filter(Boolean),
-    dryRun: flags.has('dry-run'),
-    remove: flags.has('remove'),
-    live: flags.has('live'),
+    dryRun: flags['dry-run'],
+    remove: flags.remove,
+    live: flags.live,
   }
   let result: WebhookResult
   if (stripeUrl) {

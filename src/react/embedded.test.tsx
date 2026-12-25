@@ -3,10 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { forgetScripts, GIVE_UP_MS, paypalSdkUrl, STRIPE_JS, StripeEmbeddedCheckout } from './embedded.js'
-import { PaypalButtons } from './paypalButtons.js'
+import { PaypalButtons, PaypalCaptureButton } from './paypalButtons.js'
 import type { CompleteReturnRef } from './types.js'
 
-type Answer = { status: string; purpose: string; ref: { type: string; id: string }; declined?: true } | null
+type Answer = { status: string; purpose: string; ref: { type: string; id: string }; declined?: true; reordered?: true } | null
 const completeReturn = vi.fn<(a: { processor: string; token: string }) => Promise<Answer>>()
 vi.mock('convex/react', () => ({ useAction: () => completeReturn }))
 const ref = 'payments:completeReturn' as unknown as CompleteReturnRef
@@ -143,6 +143,32 @@ test('PayPal: a declined order PayPal can’t restart (no actions.restart) goes 
   await act(() => buttons[0].onApprove({ orderID: 'ORDER1' }, {}))
   expect(navigate).toHaveBeenCalledWith(paypalPayment.returnUrl)
   await expect(buttons[0].createOrder()).rejects.toThrow('This payment can’t be started now.')
+})
+
+test('PayPal: a decline that moved the payment to a new order (a retry’s) never presses the old one again: the return page lets the buyer start again', async () => {
+  const navigate = vi.fn()
+  const restart = vi.fn(() => Promise.resolve())
+  completeReturn.mockResolvedValue({ status: 'pending', purpose: 'bid', ref: { type: 'bid', id: 'b1' }, declined: true, reordered: true })
+  render(<PaypalButtons payment={paypalPayment} completeReturn={ref} navigate={navigate} />)
+  await finishScript(paypalSdkUrl('client-1'))
+  await waitFor(() => expect(buttons).toHaveLength(1))
+  await act(() => buttons[0].onApprove({ orderID: 'ORDER1' }, { restart }))
+  expect(restart).not.toHaveBeenCalled()
+  expect(navigate).toHaveBeenCalledWith(paypalPayment.returnUrl)
+  await expect(buttons[0].createOrder()).rejects.toThrow('This payment can’t be started now.')
+})
+
+test('PayPal: a button drawn again during a press ends that press, whose window closed with it', async () => {
+  const onBusy = vi.fn()
+  const props = { clientId: 'client-1', order: () => Promise.resolve({ orderId: 'ORDER1', returnUrl: 'https://app.example.org/back' }), completeReturn: ref, paypalOnly: true, onBusy }
+  const { rerender } = render(<PaypalCaptureButton {...props} />)
+  await finishScript(paypalSdkUrl('client-1'))
+  await waitFor(() => expect(buttons).toHaveLength(1))
+  await act(async () => void (await buttons[0].createOrder()))
+  expect(onBusy).toHaveBeenLastCalledWith(true)
+  rerender(<PaypalCaptureButton {...props} style={{ color: 'black' }} />)
+  await waitFor(() => expect(buttons).toHaveLength(2))
+  expect(onBusy).toHaveBeenLastCalledWith(false)
 })
 
 test('PayPal: if capturing fails, the buyer still goes to the return page, which asks again', async () => {

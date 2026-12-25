@@ -3,7 +3,7 @@
 // transitions in checkouts.ts, which keep the registered functions (their paths are the component's API).
 import type { Doc, Id } from './_generated/dataModel.js'
 import { type MutationCtx, type QueryCtx } from './_generated/server.js'
-import { scheduleAbandoned } from './schedules.js'
+import { scheduleAbandoned } from './schedulePeriods.js'
 import { scheduleForThing } from './scheduleHelpers.js'
 
 /** How long a PayPal capture's claim keeps the buyer from cancelling; after that it is stale (the capture died). */

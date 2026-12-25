@@ -2,6 +2,48 @@
 
 What changed in each release, and what an app that uses the library has to do about it. Newest first.
 
+## v0.17.0
+
+Fixes from the 2026-12-24 audit. Nothing breaks an app's typecheck or needs a migration (new fields are optional), but check the
+retry page if you wrote your own.
+
+- **Refunds sent again:** a refund that failed at the processor and was sent again could be marked failed once more by news of its
+  first attempt, telling the app `reversed` and inviting a second, real refund. Each attempt's refund is now kept apart, and
+  before a refund is sent again the processor is asked whether it already made it.
+- **Late events:** an old "payment failed" no longer fails a bank payment on its way (Stripe is read again first; PayPal's
+  must be the checkout's current order), and a dispute's late "opened" no longer reopens one that is closed.
+- **Saved-method charges stuck in `processing`** after a lost webhook are now read by the sweep, so `paid` or `failed` **may
+  arrive for old charges** in the first hours after upgrading.
+- **Giving up a payment waiting on micro-deposits** (ADR 0001, amended). Payer: `cancelCheckout({ checkoutId, verifying: true })`,
+  or `giveUp` on `CheckoutVerifying`. Admin: export `cancelVerifying` from `adminApi()` and pass it to `PaymentsAdminPage` as
+  `cancelVerifying`. Without these nothing changes: `cancelCheckout` alone leaves such a payment waiting, as before.
+  `on.abandoned` is then told `cancelled` for a checkout that was `verifying`. Only for payments made on the app's own page:
+  Stripe can't cancel one made on its hosted page (code `'not_cancelable'`).
+- **PayPal retries (`retryWithPaypal`):** a card declined at capture leaves the retry `pending` under a new order (`declined`,
+  `reordered`), as on-page payments do, instead of failing it, and `on.failed` isn't told. `OnPagePayment`'s retry mode does the
+  right thing; a page of your own must call `retryWithPaypal` at every press, never keep an order after `reordered`, and offer
+  "try again" on its return page for `cancelled`.
+- **Stripe retries (`StripeRetryPayment`, `OnPagePayment`'s retry mode):** when the connection drops while Stripe confirms, the
+  payer goes to `returnUrl` (default the same page) with `?payment_intent=` instead of being told the payment failed. That page
+  must handle it, and say "didn't go through" only for `failed`: `error`, `refund_needed` and `verifying` mean something else
+  (example/src/RetryBidPayment.tsx).
+- **A retry whose start died** no longer locks the payer out for a day; for the first minute it answers "This payment is
+  still starting. Please try again in a moment."
+- **Micro-deposits** are no longer lost when Pay is pressed twice at once.
+- **Processor trouble** (an expired token, a rate limit) while saving a method is no longer worded as the payer's card being
+  unusable: the component's fallback sentence shows, and the error is in the logs.
+- **Admin page:** Paid lists payments that arrived for a sale the app refused, first; `refundQuestion` is now asked for those too, so check
+  `checkout.status === 'paid'` before offering to put something back on sale. Issues: `missing_there` can now be about a
+  payment still `processing` that the processor no longer has.
+- **Rate limits:** `startScheduleCheckout` counts against `customer` for an owner new to Stripe. `cancelCheckout` gives the start
+  back to the key it was counted against, so `limitKey` there is no longer needed.
+- **Comparison:** `truncated` is also true when a payment couldn't be read. PayPal payments that were denied are no longer reported.
+- **Timeline:** one entry per refund and kind; a hosted Stripe checkout may have a `pending` entry, and `pendingReason` says what
+  Stripe waits for.
+- **CLI:** `ed-payments webhooks` keeps the events you added earlier unless `--extra-events` is given (`''` for none), and refuses
+  flags it doesn't know.
+- **Cleanup** keeps failed and abandoned checkouts for the whole retention time after they _ended_.
+
 ## v0.16.0
 
 Not breaking: nothing to change unless you want the history.

@@ -79,7 +79,7 @@ export function Note({ children, className }: { children: ReactNode; className?:
 
 /**
  * An action that moves money or can't be undone asks once more: the first click turns the button
- * red with `confirmLabel`, the second runs `onConfirm`. Leaving the button disarms it. `onConfirm`
+ * red with `confirmLabel`, the second runs `onConfirm`. A double-click only asks. Leaving the button disarms it. `onConfirm`
  * shows its own errors (the page's actions go through useSaver, which never rejects).
  */
 export function ConfirmButton({ children, confirmLabel, onConfirm, disabled }: { children: ReactNode; confirmLabel: ReactNode; onConfirm: () => Promise<unknown>; disabled?: boolean }) {
@@ -96,7 +96,9 @@ export function ConfirmButton({ children, confirmLabel, onConfirm, disabled }: {
       variant={armed ? 'destructive' : 'outline'}
       aria-live="polite"
       disabled={disabled}
-      onClick={() => {
+      onClick={(e) => {
+        // The later clicks of a double-click (detail counts them; the keyboard's is 0) would answer a question nobody has read.
+        if (e.detail > 1) return
         if (!armed) return setArmed(true)
         setArmed(false)
         void onConfirm()

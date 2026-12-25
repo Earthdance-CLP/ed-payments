@@ -105,17 +105,19 @@ export function publicApi<C extends GenericValidator>(p: Payments<C>) {
     /**
      * The buyer won't pay the checkout they started on the app's page (they pressed Edit): closed
      * now, and their start given back to their rate limit (Payments.cancel). `checkoutId` is what
-     * start returned to them. Returns how it stands; null: not this app's.
+     * start returned to them. Returns how it stands; null: not this app's. One waiting on micro-deposits is left waiting
+     * (`verifying`), unless the payer asks to give that payment up and pay another way: `verifying: true` (refused, code
+     * 'not_cancelable', for one made on Stripe's page or embedded, which Stripe won't cancel).
      */
     cancelCheckout: actionGeneric({
-      args: { checkoutId: v.string() },
-      handler: async (ctx, { checkoutId }): Promise<{ status: string } | null> => {
+      args: { checkoutId: v.string(), verifying: v.optional(v.boolean()) },
+      handler: async (ctx, { checkoutId, verifying }): Promise<{ status: string } | null> => {
         if (!checkoutId || checkoutId.length > 64) return null
         // Counted only for a checkout of this app, as completeReturn is: a made-up id asks nothing and costs no one.
         const c = await ctx.runQuery(p.component.checkouts.get, { id: checkoutId })
         if (!c || c.app !== p.app) return null
         await p.takeLimits(ctx, 'cancel', `checkout:${checkoutId}`, 4)
-        return await p.cancel(ctx, checkoutId)
+        return await p.cancel(ctx, checkoutId, { verifying })
       },
     }),
   }

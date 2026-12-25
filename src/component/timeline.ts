@@ -48,7 +48,8 @@ async function checkoutFor(ctx: MutationCtx, app: string, processor: Processor, 
 
 /**
  * Adds an event to its checkout's timeline, once per event; one about no checkout of this app is left out. A hosted Stripe
- * checkout's PaymentIntent says paid and on its way again after the session's own events have: only its failures are kept.
+ * checkout's PaymentIntent says paid and on its way again after the session's own events have: only what the session never
+ * says is kept, its failures and what it waits on the payer for.
  */
 export const record = mutation({
   args: { processor, eventId: v.string(), note: timelineNote },
@@ -67,7 +68,7 @@ async function recordTimeline(ctx: MutationCtx, processor: Processor, eventId: s
   if (seen) return
   const c = await checkoutFor(ctx, note.app, processor, note.lookup)
   if (!c) return
-  if ((c.kind ?? 'hosted') === 'hosted' && note.type.startsWith('payment_intent.') && note.facts.kind !== 'failed') return
+  if ((c.kind ?? 'hosted') === 'hosted' && note.type.startsWith('payment_intent.') && note.facts.kind !== 'failed' && !note.facts.pendingReason) return
   const facts = { ...note.facts }
   // Stripe's events carry no fee; the checkout has the fee its balance transaction said, read when this payment settled it.
   const samePayment = (note.lookup.paymentRef ?? c.paymentRef) === c.paymentRef
@@ -84,6 +85,20 @@ export async function deleteTimeline(ctx: MutationCtx, checkoutId: Id<'checkouts
   const doomed = rows.slice(0, limit)
   for (const r of doomed) await ctx.db.delete(r._id)
   return { deleted: doomed.length, done: rows.length <= limit }
+}
+
+/**
+ * Stripe tells of one refund in several events (refund.created, then refund.updated) that may say the same: the first to say
+ * it is shown, so a page adding up what was refunded counts each refund once. Left out here, not when recorded, so
+ * timelines already kept read right too.
+ */
+function withoutRepeats(rows: Doc<'timeline'>[]): Doc<'timeline'>[] {
+  const said = new Set<string>()
+  return rows.filter((r) => {
+    if (!r.refundId) return true
+    const news = `${r.refundId} ${r.kind}`
+    return said.has(news) ? false : !!said.add(news)
+  })
 }
 
 const entry = v.object({ eventId: v.string(), type: v.string(), ...timelineFacts })
@@ -131,7 +146,7 @@ export const forRef = query({
           processorCheckoutId: c.processorCheckoutId ?? null,
           paymentRef: c.paymentRef ?? null,
           truncated: rows.length > entryCap,
-          entries: rows.slice(0, entryCap).map((r) => ({
+          entries: withoutRepeats(rows.slice(0, entryCap)).map((r) => ({
             eventId: r.eventId,
             type: r.type,
             kind: r.kind,

@@ -19,4 +19,8 @@ Micro-deposits are an option on each `start` / `startOnPage` call (`bankVerifica
 
 ## Consequences
 
-A new status in the component's schema and in every app's code that switches on status; an app that turns micro-deposits on needs a matching state of its own. Webhooks must be registered again for the new event. Revisit if Stripe changes how micro-deposit verification ends.
+A new status in the component's schema and in every app's code that switches on status; an app that turns micro-deposits on needs a matching state of its own. Webhooks must be registered again for the new event.
+
+Amended 2026-12-24 (Adam): the payer or an admin may give up a `verifying` payment to pay another way, only by asking for exactly that (`cancelCheckout({ verifying: true })`, `cancelVerifying`). It is canceled at Stripe before it is closed, and nothing has been debited by then. A new start on its own still refuses. This works for payments made on the app's own page; Stripe has no way to cancel one made on its hosted page once the account is typed in, so that one is refused and runs to its deadline.
+
+Revisit if Stripe changes how micro-deposit verification ends.

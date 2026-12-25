@@ -4,9 +4,10 @@
 // membership.startOnPage with the total it showed, and the component passes the checkout the last press started as
 // replaces, so a press after a decline pays the same attempt. The fields take the page's colours.
 import { dollars } from '@earthdance/payments/core'
-import { OnPagePayment, usePageTheme, type OnPageQuote, type PageColors } from '@earthdance/payments/react'
+import { OnPagePayment, usePageTheme, type OnPageQuote, type OnPageStartArgs, type PageColors } from '@earthdance/payments/react'
 import { useAction, useQuery } from 'convex/react'
 import { api } from '../convex/_generated/api.js'
+import { forgetCheckout, keepCheckout } from './startedCheckout.js'
 
 const STRIPE_PUBLISHABLE_KEY = 'pk_test_example'
 const MONTHLY_CENTS = 1500
@@ -18,6 +19,11 @@ export function JoinOnPage({ name, email }: { name: string; email: string }) {
   const startRedirect = useAction(api.membership.startRedirect)
   // PayPal's public client id from the server (null without PayPal keys: no PayPal tab).
   const paypalClientId = useQuery(api.payments.paypalClientId) ?? undefined
+  const start = async (a: OnPageStartArgs) => {
+    const started = await startOnPage({ name, email, ...a })
+    keepCheckout('membership', started.checkoutId)
+    return started
+  }
   // From the tab's quote: the total the press sends to the server as shown, so the button says what is charged.
   const label = ({ totalCents }: OnPageQuote) => `Pay ${dollars(totalCents)} and join`
   const note = 'Charged every month until you cancel.'
@@ -35,8 +41,11 @@ export function JoinOnPage({ name, email }: { name: string; email: string }) {
       amountCents={MONTHLY_CENTS}
       saveForLater
       payer={{ name, email }}
-      start={(a) => startOnPage({ name, email, ...a })}
-      startRedirect={(a) => startRedirect({ email, ...a })}
+      start={start}
+      startRedirect={(a) => {
+        forgetCheckout('membership')
+        return startRedirect({ email, ...a })
+      }}
       appearance={theme?.stripe}
       paypalStyle={theme?.paypal}
       classNames={{ tabList: 'bg-secondary' }}

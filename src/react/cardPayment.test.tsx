@@ -80,6 +80,15 @@ test('a declined card is said under the fields and the buyer stays to try anothe
   expect(navigate).not.toHaveBeenCalled()
 })
 
+test('a declined card whose checkout moved to a new order goes to the return page: this order takes no other card', async () => {
+  capture.mockResolvedValue({ status: 'pending', declined: true, reordered: true })
+  const navigate = vi.fn()
+  render(<PaypalCardPayment payment={payment} completeReturn={'completeReturn' as unknown as CompleteReturnRef} submitLabel="Give monthly" navigate={navigate} />)
+  await loaded()
+  fireEvent.click(screen.getByRole('button', { name: 'Give monthly' }))
+  await waitFor(() => expect(navigate).toHaveBeenCalledWith(payment.returnUrl))
+})
+
 test('a capture that throws (the answer lost on the way back) goes to the return page, which asks the server how it stands', async () => {
   capture.mockRejectedValue(new Error('[CONVEX A(payments:completeReturn)] [Request ID: 1] Server Error'))
   const navigate = vi.fn()

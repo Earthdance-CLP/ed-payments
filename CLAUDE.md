@@ -32,7 +32,7 @@ the v0.2 plan ("own all payment paths, bids included").
 
 ## Where things are
 
-- Facade: `src/client/index.ts` (`Payments`; its doc blocks are the API docs, a module function behind one says "See Payments.x"; the client modules call each other directly, not through `Payments`); hosted checkouts: starting `src/client/hosted.ts` (re-exports the rest), settling `hostedSettle.ts`, the return page and `cancel` `hostedReturn.ts`, reuse and replacing `hostedReuse.ts`; refunds `src/client/refunds.ts` + `src/component/refunds.ts`; sweep `src/client/sweep.ts`
+- Facade: `src/client/index.ts` (`Payments`; its doc blocks are the API docs, a module function behind one says "See Payments.x"; the client modules call each other directly, not through `Payments`); hosted checkouts: starting `src/client/hosted.ts` (re-exports the rest), settling `hostedSettle.ts`, the return page and `cancel` `hostedReturn.ts`, reuse and replacing `hostedReuse.ts`; refunds `src/client/refunds.ts` + `src/component/refunds.ts` (which row a processor's refund is: `refundMatch.ts`); sweep `src/client/sweep.ts`
 - On-page presses and one payment per thing (replaces, reuse, chains): `hosted.ts` `start` / `beginScheduleFirst` (one `begin` behind both) + `hostedReuse.ts` `reuseOrClose` / `reopen` + `src/component/checkouts.ts` `createForRef` (the registered functions; helpers `paidForRef` / `openForRef` / `paidElsewhere` / `chainOf` / `closeChain` / `counts` in `src/component/chain.ts`); `startOnPage` in `src/client/schedules.ts`; the picker in `src/react/onPagePayment.tsx`
 - The PayPal button (script, press, capture, decline wording) for embedded, on-page and saving: `src/react/paypalButtons.tsx`; Stripe Payment Element: `src/react/usePaymentElement.ts` (mounting and in-place changes), the forms in `stripe.tsx`, Elements options and the Stripe.js types in `stripeElements.ts`, `useStripeSetupReturn` in `stripeSetupReturn.ts`
 - Quote and fees: `src/core/fees.ts`
@@ -61,12 +61,18 @@ the v0.2 plan ("own all payment paths, bids included").
   one before, and never sooner than an hour from now (`failPeriod`), so a period is never charged twice within the hour.
 - A row the worker can't act on (a throw before a checkout exists, a processor 404) leaves the scanned range: pushed back with
   an issue opened (`schedule_error`), or closed (an expired checkout gone at the processor), never only logged.
-- A processing payment is read again from the processor until it settles (the sweep, every six hours); only failStart's failed
+- A processing payment is read again from the processor until it settles (the sweep, every six hours; by `paymentRef` when it has
+  no `processorCheckoutId`, as a saved method's charge), and one gone there opens an issue and keeps its thing locked; only failStart's failed
   rows (`startFailedAt`) may become processing, so a late "processing" never revives a payment that failed.
 - Webhook refusals are logged and raise an issue; nothing that affects money fails silently. A list read up to a page cap says
   `truncated` or throws; a search that can't be complete (PayPal's give-up) refuses rather than reading as "nothing paid".
+- A refund's `processorRefundId` belongs to its current attempt; the earlier ones, in `formerRefundIds`, change nothing when a
+  webhook or the comparison names them again (`whichRefund` in `src/component/refundMatch.ts`). A refund sent again is first
+  looked for at the processor.
+- An event that says a payment failed is checked against a fresh read before it fails one on its way: events come late and out of order.
+- A `verifying` payment is closed only when its payer or an admin asks for that by name (`verifying: true`, `cancelVerifying`), after it is canceled at Stripe.
 - State flags are fields, never `lastError` text.
-- Index scans use cursors; a row that is skipped must leave the scanned range.
+- Index scans use cursors; a row that is skipped must leave the scanned range, so the sweep notes a row (`noteChecked`, refunds included) before it reads the processor.
 
 ## Errors
 

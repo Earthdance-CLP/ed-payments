@@ -70,7 +70,8 @@ The README has the "Adopt in 5 steps" set-up, `docs/api.md` the API and `docs/up
     `<StripeEmbeddedCheckout>` with the returned `embedded`; never load PayPal's or Stripe's scripts
     yourself or capture from the browser. Give them an `onFallback` that starts the same purchase as a
     redirect, so a blocked script never strands the buyer. When the buyer leaves the payment step
-    (Edit, or the fallback), close the started checkout with `publicApi().cancelCheckout`.
+    (Edit, or the fallback), close the started checkout with `publicApi().cancelCheckout`. One waiting on micro-deposits stays
+    open unless you pass `verifying: true`: do that only from a button that says the payer gives that payment up.
 11. **Saving for later in PayPal's vault:** `setupPaypalMethod` in your action, `<PaypalCardFields>` or
     `<PaypalSaveButton>` with the setup token, then `savePaypalMethod` with the id `onSaved` gives you;
     store only the returned `paymentMethodId` (`paypal:…`). Pick where a new card goes with

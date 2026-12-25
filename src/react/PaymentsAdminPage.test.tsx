@@ -3,7 +3,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { PaymentsAdminPage } from './PaymentsAdminPage.js'
 import type { RefundQuestion } from './PaymentsAdminPage.js'
-import type { CheckoutSummary, OpenRefund, PaymentIssue, PaymentsAdminApi } from './types.js'
+import type { ApiFromModules } from 'convex/server'
+import type { adminApi } from '../client/api.js'
+import type { CancelVerifyingRef, CheckoutSummary, OpenRefund, PaymentIssue, PaymentsAdminApi } from './types.js'
 
 const checkout: CheckoutSummary = {
   id: 'c1',
@@ -70,6 +72,7 @@ const calls = {
   resolveIssue: vi.fn<Fn<null>>(async () => null),
   retryCharge: vi.fn<Fn<null>>(async () => null),
   giveUpCharge: vi.fn<Fn<{ status: string }>>(async () => ({ status: 'failed' })),
+  cancelVerifying: vi.fn<Fn<{ status: string }>>(async () => ({ status: 'abandoned' })),
 }
 type Name = keyof typeof calls
 
@@ -83,13 +86,17 @@ let openRefunds: OpenRefund[] = [openRefund]
 let listed: Record<string, CheckoutSummary[]> = {}
 /** What the page's openCount query answers. */
 let openCount = 0
+/** Statuses whose payments query has more to load, and what loads it. */
+let more: Record<string, () => void> = {}
+/** What the page's issues query answers. */
+let issues: PaymentIssue[] = [issue]
 
 vi.mock('convex/react', () => ({
   useQuery: (fn: string) => (fn === 'openRefunds' ? openRefunds : fn === 'openCount' ? openCount : fn === 'access' ? level && { level, name: 'Bo', skipApproval } : undefined),
   usePaginatedQuery: (fn: string, args: { status?: string }) => ({
-    results: fn === 'issues' ? [issue] : fn === 'byStatus' ? (listed[args.status ?? ''] ?? []) : [],
-    status: 'Exhausted',
-    loadMore: () => {},
+    results: fn === 'issues' ? issues : fn === 'byStatus' ? (listed[args.status ?? ''] ?? []) : [],
+    status: fn === 'byStatus' && more[args.status ?? ''] ? 'CanLoadMore' : 'Exhausted',
+    loadMore: () => more[args.status ?? '']?.(),
   }),
   useMutation: (fn: Name) => calls[fn],
   useAction: (fn: Name) => calls[fn],
@@ -103,6 +110,8 @@ beforeEach(() => {
   openRefunds = [openRefund]
   listed = { paid: [checkout] }
   openCount = 0
+  more = {}
+  issues = [issue]
   for (const fn of Object.values(calls)) fn.mockClear()
 })
 afterEach(cleanup)
@@ -406,6 +415,128 @@ test('a tab lists bank payments waiting for their payer to confirm two small dep
   const row = rowOf(screen.getByText('Rent, December'))
   expect(within(row).getByText(/^Confirm by .*Dec/)).toBeTruthy()
   listed = {}
+})
+
+const cancelVerifying = 'cancelVerifying' as unknown as CancelVerifyingRef
+const waiting: CheckoutSummary = { ...checkout, id: 'c5', kind: 'onPage', status: 'verifying', paidCents: null, refundedCents: 0, description: 'Rent, December' }
+
+test('an app that doesn’t export cancelVerifying yet still typechecks, and its page offers no cancelling', () => {
+  // Convex's generated api answers any name at runtime (anyApi), so the page can't tell from `api`: the app passes the function.
+  const older = api as Omit<ApiFromModules<{ m: ReturnType<typeof adminApi> }>['m'], 'cancelVerifying' | 'paypalHistory'>
+  const accepted: PaymentsAdminApi = older
+  listed = { verifying: [waiting] }
+  render(<PaymentsAdminPage api={accepted} />)
+  showTab('Waiting for bank check')
+  expect(screen.getByText('Rent, December')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Cancel this payment' })).toBeNull()
+})
+
+test.each([
+  ['abandoned', /^Rent, December: cancelled\. Nothing was taken/],
+  ['processing', /^Rent, December: not cancelled\. .*on its way/],
+  ['paid', /^Rent, December: not cancelled\. .*gone through/],
+])('an admin cancels a payment waiting on small deposits, asked twice, and reads what came of it: %s', async (status, said) => {
+  calls.cancelVerifying.mockResolvedValueOnce({ status })
+  listed = { verifying: [waiting] }
+  const page = <PaymentsAdminPage api={api} auth={{ token: 't' }} cancelVerifying={cancelVerifying} />
+  const { rerender } = render(page)
+  showTab('Waiting for bank check')
+  const row = rowOf(screen.getByText('Rent, December'))
+  expect(within(row).getByText(/No money has been taken.*pay another way/)).toBeTruthy()
+  fireEvent.click(within(row).getByRole('button', { name: 'Cancel this payment' }))
+  expect(calls.cancelVerifying).not.toHaveBeenCalled()
+  fireEvent.click(within(row).getByRole('button', { name: 'Stop waiting and cancel it?' }))
+  expect((await screen.findByRole('status')).textContent).toMatch(said)
+  expect(calls.cancelVerifying).toHaveBeenCalledWith({ auth: { token: 't' }, checkoutId: 'c5' })
+  // The payment leaves this tab's list; what came of it stays said.
+  listed = {}
+  rerender(<PaymentsAdminPage api={api} auth={{ token: 't' }} cancelVerifying={cancelVerifying} />)
+  expect(screen.queryByText('Rent, December')).toBeNull()
+  expect(screen.getByRole('status').textContent).toMatch(said)
+})
+
+test('a payment Stripe won’t cancel says so by its row; someone who may only ask for refunds isn’t offered it', async () => {
+  const { ConvexError } = await import('convex/values')
+  calls.cancelVerifying.mockRejectedValueOnce(new ConvexError({ code: 'not_cancelable', message: 'Stripe won’t cancel this payment.' }))
+  listed = { verifying: [waiting] }
+  const { unmount } = render(<PaymentsAdminPage api={api} cancelVerifying={cancelVerifying} />)
+  showTab('Waiting for bank check')
+  const row = rowOf(screen.getByText('Rent, December'))
+  fireEvent.click(within(row).getByRole('button', { name: 'Cancel this payment' }))
+  fireEvent.click(within(row).getByRole('button', { name: 'Stop waiting and cancel it?' }))
+  await waitFor(() => expect(within(row).getByRole('alert').textContent).toBe('Stripe won’t cancel this payment.'))
+  expect(screen.queryByRole('status')).toBeNull()
+  unmount()
+  level = 'request'
+  render(<PaymentsAdminPage api={api} cancelVerifying={cancelVerifying} />)
+  showTab('Waiting for bank check')
+  expect(screen.queryByRole('button', { name: 'Cancel this payment' })).toBeNull()
+})
+
+test('a payment made on Stripe’s page can’t be cancelled, so the page says it ends by itself instead of offering it', () => {
+  listed = { verifying: [{ ...waiting, kind: 'hosted' }] }
+  render(<PaymentsAdminPage api={api} cancelVerifying={cancelVerifying} />)
+  showTab('Waiting for bank check')
+  const row = rowOf(screen.getByText('Rent, December'))
+  expect(within(row).queryByRole('button', { name: 'Cancel this payment' })).toBeNull()
+  expect(within(row).getByText('Started on Stripe’s page, so it can’t be cancelled here; it ends by itself at the deadline.')).toBeTruthy()
+})
+
+test('money owed back that was refunded in full is left out, and a page of only those can still load more', () => {
+  const owed: CheckoutSummary = { ...checkout, id: 'c6', status: 'refund_needed', refundedCents: 0, description: 'Last seat' }
+  const returned: CheckoutSummary = { ...owed, id: 'c7', refundedCents: 10000, description: 'Sent back' }
+  const heading = () => screen.queryByRole('heading', { name: 'Paid, but the sale couldn’t be made' })
+  const loadMore = vi.fn()
+  listed = { refund_needed: [returned] }
+  more = { refund_needed: loadMore }
+  const { rerender } = render(<PaymentsAdminPage api={api} />)
+  showTab('Paid')
+  expect(heading()).toBeTruthy()
+  expect(screen.queryByText('Sent back')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
+  expect(loadMore).toHaveBeenCalledTimes(1)
+  listed = { refund_needed: [returned, owed] }
+  more = {}
+  rerender(<PaymentsAdminPage api={api} refundQuestion={() => null} />)
+  expect(screen.getByText('Last seat')).toBeTruthy()
+  expect(screen.queryByText('Sent back')).toBeNull()
+  listed = { refund_needed: [returned] }
+  rerender(<PaymentsAdminPage api={api} />)
+  expect(heading()).toBeNull()
+})
+
+test('money owed back stays findable after “Don’t refund”: the Paid tab lists it, labelled, and its refund can be asked for again', async () => {
+  openRefunds = []
+  skipApproval = true
+  listed = { refund_needed: [{ ...checkout, id: 'c6', status: 'refund_needed', refundedCents: 0, description: 'Last seat', lastError: 'That item sold while you were paying.' }] }
+  render(<PaymentsAdminPage api={api} />)
+  showTab('Paid')
+  expect(screen.getByRole('heading', { name: 'Paid, but the sale couldn’t be made' })).toBeTruthy()
+  const row = rowOf(screen.getByText('Last seat'))
+  expect(within(row).getByText('That item sold while you were paying.')).toBeTruthy()
+  fireEvent.click(within(row).getByRole('button', { name: 'Refund $100.00' }))
+  fireEvent.click(within(row).getByRole('button', { name: 'Send $100.00 back via Stripe?' }))
+  await waitFor(() => expect(calls.requestRefund).toHaveBeenCalledWith({ checkoutId: 'c6', amountCents: 10000, reason: 'Refunded by an admin' }))
+})
+
+test('with no money owed back the Paid tab doesn’t mention it, and “Don’t refund” says where the payment stays', () => {
+  render(<PaymentsAdminPage api={api} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Don’t refund' }))
+  expect(screen.getByText(/stays in the Paid tab/)).toBeTruthy()
+  showTab('Paid')
+  expect(screen.queryByRole('heading', { name: 'Paid, but the sale couldn’t be made' })).toBeNull()
+})
+
+test('a PayPal charge with an unknown outcome is worded for PayPal, not Stripe', async () => {
+  issues = [{ ...issue, processor: 'paypal', detail: 'PayPal didn’t answer.' }]
+  calls.giveUpCharge.mockResolvedValueOnce({ status: 'paid' })
+  render(<PaymentsAdminPage api={api} />)
+  const row = rowOf(screen.getByText('PayPal didn’t answer.'))
+  expect(within(row).getByText(/PayPal is asked first/)).toBeTruthy()
+  fireEvent.click(within(row).getByRole('button', { name: 'Give up' }))
+  fireEvent.click(within(row).getByRole('button', { name: 'Give up on this charge?' }))
+  expect((await within(row).findByRole('status')).textContent).toBe('PayPal had this charge as paid; recorded that instead.')
+  expect(row.textContent).not.toContain('Stripe')
 })
 
 test('a payment refunded in full says so and offers no refund', () => {
