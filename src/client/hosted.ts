@@ -8,7 +8,7 @@ import { stripe } from '../core/stripe.js'
 import { isMethodFor, tagFor, type Method, type Ref } from '../core/types.js'
 import type { EmbeddedPayment, OnPagePayment, Payments, RunActionCtx, StartArgs, StartedEmbedded, StartedOnPage, StartedRedirect } from './index.js'
 import { attachStarted, refusePaid, resolveRef, reuseOrClose } from './hostedReuse.js'
-import { cleanPayer, serverErrorText, refuseChangedQuote, withParam } from './util.js'
+import { cleanPayer, ownLimit, serverErrorText, refuseChangedQuote, withParam } from './util.js'
 
 const DEFAULT_EXPIRY_MS = 3 * 60 * 60_000
 
@@ -76,6 +76,7 @@ async function begin(p: Payments, ctx: RunActionCtx, a: StartArgs<unknown> & { r
   const expiresAt = a.expiresAt ?? now + DEFAULT_EXPIRY_MS
   const returnUrl = p.url(a.returnPath)
   const cancelUrl = p.url(a.cancelPath)
+  const limits = await p.limits(ctx, 'start', a.payer.email, 1, a.limitKey)
   const row = {
     app: p.app,
     ref: a.ref,
@@ -91,7 +92,8 @@ async function begin(p: Payments, ctx: RunActionCtx, a: StartArgs<unknown> & { r
     expiresAt,
     context: a.context,
     callbacks: await p.handles(),
-    limits: await p.limits(ctx, 'start', a.payer.email, 1, a.limitKey),
+    limits,
+    startLimit: ownLimit(limits),
     ...(save ? { scheduleId: save.scheduleId, schedulePeriod: save.schedulePeriod, stripeCustomerId: save.stripeCustomerId } : {}),
     ...(microdeposits(a, !!save) ? { bankVerification: 'microdeposits' as const } : {}),
     now,
@@ -101,7 +103,8 @@ async function begin(p: Payments, ctx: RunActionCtx, a: StartArgs<unknown> & { r
   if (!made.created) return { replacedBy: made.id }
   const checkoutId = made.id
   try {
-    const made = a.processor === 'stripe' ? await startStripe(p, checkoutId, a, returnUrl, cancelUrl, expiresAt, now, save) : await startPaypal(p, ctx, checkoutId, a, returnUrl, cancelUrl, save)
+    const asked = { checkoutId, args: a, returnUrl, cancelUrl, expiresAt, now, save }
+    const made = a.processor === 'stripe' ? await startStripe(p, asked) : await startPaypal(p, ctx, asked)
     await attachStarted(p, ctx, checkoutId, made.id)
     if (made.onPage) return { checkoutId, onPage: made.onPage, reused: false }
     return made.embedded ? { checkoutId, embedded: made.embedded } : { checkoutId, redirectUrl: made.url }
@@ -116,7 +119,19 @@ async function begin(p: Payments, ctx: RunActionCtx, a: StartArgs<unknown> & { r
 export const microdeposits = (a: Pick<StartArgs<unknown>, 'processor' | 'method' | 'bankVerification'>, saves: boolean) =>
   a.bankVerification === 'microdeposits' && a.processor === 'stripe' && a.method === 'ach' && !saves
 
-export async function startStripe(p: Payments, checkoutId: string, a: StartArgs<unknown>, returnUrl: string, cancelUrl: string, expiresAt: number, now: number, save?: { stripeCustomerId?: string }) {
+/** What the processor is asked for a checkout's row, by the press that made it and by one that finds it still starting (resume). */
+interface Asked {
+  checkoutId: string
+  args: StartArgs<unknown>
+  returnUrl: string
+  cancelUrl: string
+  expiresAt: number
+  now: number
+  /** Only for a schedule's first payment: given at all, the method that pays is saved for it. */
+  save?: { stripeCustomerId?: string; paypalCustomerId?: string }
+}
+
+export async function startStripe(p: Payments, { checkoutId, args: a, returnUrl, cancelUrl, expiresAt, now, save }: Asked) {
   if (a.ui === 'onPage') {
     // Only the method the payer chose, so the checkout's method is what pays and a press on another tab starts afresh.
     const pi = await stripe.createPaymentIntent(
@@ -200,7 +215,7 @@ export function paypalPayment(p: Payments, orderId: string, returnUrl: string, s
   return saves ? { ...payment, only: paypalKind(saves.method) } : payment
 }
 
-export async function startPaypal(p: Payments, ctx: RunActionCtx, checkoutId: string, a: StartArgs<unknown>, returnUrl: string, cancelUrl: string, save?: { paypalCustomerId?: string }) {
+export async function startPaypal(p: Payments, ctx: RunActionCtx, { checkoutId, args: a, returnUrl, cancelUrl, save }: Asked) {
   const onAppPage = a.ui === 'embedded' || a.ui === 'onPage'
   const order = await createPaypalOrder(
     p,

@@ -35,7 +35,7 @@ export interface TimelineFacts {
   /** A refused payment's code (insufficient_funds, a PayPal response code); a refused refund's in declineReason. */
   declineCode?: string
   declineReason?: string
-  /** Why a payment waits (PayPal's hold reason). */
+  /** Why a payment waits: PayPal's hold reason, or what Stripe asks of the payer (verify_with_microdeposits, use_stripe_sdk or redirect_to_url for 3-D Secure). */
   pendingReason?: string
   /** Why, in words, when the kind alone doesn't say (a reversal's 'Reversed by PayPal', as the ledger words it). */
   reason?: string
@@ -89,6 +89,7 @@ export function stripeTimeline(app: string, event: StripeEvent): TimelineNote | 
           amountCents: kind === 'paid' && pi.amount_received ? pi.amount_received : pi.amount,
           ...opt('declineCode', err ? declineCodeOf({ processor: 'stripe', code: err.code, declineCode: err.decline_code }) : undefined),
           ...opt('declineReason', err?.message),
+          ...(event.type === 'payment_intent.requires_action' ? opt('pendingReason', pi.next_action?.type) : {}),
         },
       }
     }

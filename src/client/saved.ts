@@ -6,14 +6,16 @@
 import type { Scheduler } from 'convex/server'
 import { ConvexError } from 'convex/values'
 import { customerOf, intentState, microdepositsOf, savedMethodKind, savedMethodLabel, stripe, stripeFee, stripeMethodType, type StripePaymentIntent, type StripePaymentMethod } from '../core/stripe.js'
-import { getOrderOrNull, paypal, paypalTokenOf } from '../core/paypal.js'
-import { ProcessorError, tagFor, type Payer, type Processor, type Ref, type SavedMethodKind } from '../core/types.js'
+import { getOrderOrNull, paypalTokenOf } from '../core/paypal.js'
+import { ProcessorError, type Payer, type Processor, type Ref, type SavedMethodKind } from '../core/types.js'
 import { METHOD_REMOVED, declineOf, stripeDecline } from '../core/declines.js'
 import { estimateProcessingFee } from '../core/fees.js'
-import type { Checkout, Payments, RunActionCtx } from './index.js'
+import type { Checkout, OnPagePayment, Payments, RunActionCtx } from './index.js'
 import { chargePaypalNow, paypalMethods, removePaypalMethod, verifyPaypalOwner } from './paypalVault.js'
-import { serverErrorText, withParam } from './util.js'
-import { saveForSchedule, settlePaypalOrder, settleStripeSession } from './hostedSettle.js'
+import { refusesRequest, serverErrorText, withParam } from './util.js'
+import { createPaypalOrder, paypalPayment } from './hosted.js'
+import { STARTING_MS, STILL_STARTING, attachStarted, reopen } from './hostedReuse.js'
+import { orderPaid, saveForSchedule, settlePaypalOrder, settleStripeSession } from './hostedSettle.js'
 
 export interface SavedMethod {
   /** Stripe's `pm_…`, or `paypal:<payment token id>` for a method in PayPal's vault. */
@@ -134,7 +136,7 @@ export async function verifyOwner(p: Payments, ctx: RunActionCtx, a: { owner: Re
   try {
     pm = await stripe.retrievePaymentMethod(p.stripeKeys(), a.paymentMethodId, { fetch: p.fetch })
   } catch (err) {
-    if (err instanceof ProcessorError && err.status >= 400 && err.status < 500) throw new ConvexError(UNUSABLE)
+    if (refusesRequest(err)) throw new ConvexError(UNUSABLE)
     throw err
   }
   if (customerOf(pm) !== customer.stripeCustomerId) throw new ConvexError(UNUSABLE)
@@ -213,18 +215,24 @@ export async function settleIntent(p: Payments, ctx: RunActionCtx, c: Checkout, 
 
 /**
  * The checkouts settling a chain's first payment closed in the ledger (closeChain) are closed at Stripe too, so the
- * buyer's other tab can't pay them: a PaymentIntent canceled, a session expired. A session that was waiting on
- * micro-deposits is already complete, so its PaymentIntent is canceled instead. PayPal orders need nothing, as a closed
- * checkout's order is never captured. Best effort: a payment that comes anyway is owed back.
+ * buyer's other tab can't pay them: a PaymentIntent canceled, a session expired. A session waiting on micro-deposits
+ * can't be closed: it is complete, so it doesn't expire, and Stripe won't cancel a session's PaymentIntent. Its payer can
+ * still confirm the deposits at Stripe. PayPal orders need nothing, as a closed checkout's order is never captured. Best
+ * effort: a payment that comes anyway is owed back.
  */
 export async function closeAtProcessor(p: Payments, ctx: RunActionCtx, settled: object) {
   for (const id of 'closed' in settled && Array.isArray(settled.closed) ? settled.closed : []) {
     if (typeof id !== 'string') continue
     const c = await ctx.runQuery(p.component.checkouts.get, { id })
     if (c?.processor !== 'stripe' || !c.processorCheckoutId) continue
+    if (c.kind === 'hosted' && c.verification) {
+      console.warn(
+        `payments: checkout ${c.id} was closed after another payment came first, but ${c.paymentRef ?? c.processorCheckoutId} can still be confirmed at Stripe; money that comes is owed back`,
+      )
+      continue
+    }
     try {
       if (c.kind === 'onPage') await stripe.cancelPaymentIntent(p.stripeKeys(), c.processorCheckoutId, { fetch: p.fetch })
-      else if (c.verification && c.paymentRef) await stripe.cancelPaymentIntent(p.stripeKeys(), c.paymentRef, { fetch: p.fetch })
       else await stripe.expireSession(p.stripeKeys(), c.processorCheckoutId, { fetch: p.fetch })
     } catch (err) {
       console.warn(`payments: couldn’t close ${c.processorCheckoutId} at Stripe after another payment in its chain came first: ${serverErrorText(err)}`)
@@ -361,15 +369,13 @@ export async function completeIntentReturn(p: Payments, ctx: RunActionCtx, c: Ch
 /** A PaymentIntent the buyer can still pay on the page: none tried yet, declined, or waiting for them (3-D Secure). */
 export const REUSABLE_INTENT: ReadonlySet<string> = new Set(['requires_payment_method', 'requires_confirmation', 'requires_action'])
 
-type Reused = { checkoutId: string; clientSecret: string } | { checkoutId: string; orderId: string }
-
 /**
- * The checkout a retry pays for, after checking it may be retried, with any retry still open looked
- * at: settled if it was paid meanwhile (then refused), handed back if it is the processor wanted and
- * can still be paid, else closed (a Stripe PaymentIntent canceled first, so it can't pay later; a
- * PayPal order is never captured once its checkout is abandoned).
+ * The checkout a retry pays for, after checking it may be retried, with any retry still open looked at: settled if it was
+ * paid meanwhile (then refused), handed back if it is the processor wanted, in time and can still be paid (reopen, as an
+ * on-page checkout is: a start that died is resumed, a PayPal order that takes no other card replaced), else closed (a
+ * Stripe PaymentIntent canceled first, so it can't pay later; a PayPal order is never captured once its checkout is abandoned).
  */
-async function retryable(p: Payments, ctx: RunActionCtx, checkoutId: string, want: Processor): Promise<{ original: Checkout; reuse: Reused | null }> {
+async function retryable(p: Payments, ctx: RunActionCtx, checkoutId: string, want: Processor): Promise<{ original: Checkout; reuse: { checkoutId: string; onPage: OnPagePayment } | null }> {
   const given = await ctx.runQuery(p.component.checkouts.get, { id: checkoutId })
   // A hosted or on-page checkout is paid again by starting again (an on-page one with replaces), not retried.
   if (!given || given.app !== p.app || given.kind === 'hosted' || given.kind === 'onPage') throw new ConvexError('There is no payment to retry here.')
@@ -382,26 +388,39 @@ async function retryable(p: Payments, ctx: RunActionCtx, checkoutId: string, wan
   for (const r of await ctx.runQuery(p.component.checkouts.retriesOf, { id: original.id })) {
     if (r.status === 'paid' || r.status === 'refund_needed') throw new ConvexError('This is already paid.')
     if (r.status === 'processing') throw new ConvexError('This payment is already being processed.')
-    if ((r.status !== 'pending' && r.status !== 'created') || !r.processorCheckoutId) continue
-    const abandon = () => ctx.runMutation(p.component.checkouts.abandon, { id: r.id, reason: 'replaced', now: Date.now() })
+    if (r.status !== 'pending' && r.status !== 'created') continue
+    if (r.processor === want && r.expiresAt > Date.now()) {
+      const onPage = await reopen(p, ctx, r)
+      if (onPage) return { original, reuse: { checkoutId: r.id, onPage } }
+    }
+    const close = async () => {
+      const closed = await ctx.runMutation(p.component.checkouts.cancel, { id: r.id, checked: true, replaced: true, now: Date.now() })
+      const gone = closed.outcome === 'abandoned' || (closed.outcome === 'already_handled' && (closed.status === 'abandoned' || closed.status === 'failed'))
+      // Being captured, or paid, in the moment between: opening another would let both be paid.
+      if (!gone) throw new ConvexError('This payment is already being processed.')
+    }
+    if (!r.processorCheckoutId) {
+      // Another press may still be starting it. Left behind by one that died, its payment was never handed to anyone.
+      if (r.createdAt > Date.now() - STARTING_MS) throw new ConvexError(STILL_STARTING)
+      await close()
+      continue
+    }
     if (r.processor === 'paypal') {
       const orderId = r.processorCheckoutId
       const order = await p.withPaypal(ctx, (call) => getOrderOrNull(call, orderId))
-      if (order?.status === 'COMPLETED') {
+      if (order && orderPaid(order)) {
         await settlePaypalOrder(p, ctx, r.id, order)
         throw new ConvexError('This payment is already being processed.')
       }
       // Approved but declined at capture: only the buyer captures it after that (capturePaypal), so it can be closed.
       const declinedThere = r.paypalDeclinedAt !== null
       if (order?.status === 'APPROVED' && want !== 'paypal' && !declinedThere) throw new ConvexError('A PayPal payment for this was just approved. Reload the page in a moment.')
-      if (want === 'paypal' && order && order.status !== 'VOIDED' && r.expiresAt > Date.now()) return { original, reuse: { checkoutId: r.id, orderId } }
-      await abandon()
+      await close()
       continue
     }
     const keys = p.stripeKeys()
     const pi = await stripe.paymentIntent(keys, r.processorCheckoutId, { fetch: p.fetch })
     if (await settleIntent(p, ctx, r, pi)) throw new ConvexError('This payment is already being processed.')
-    if (want === 'stripe' && REUSABLE_INTENT.has(pi.status) && pi.client_secret) return { original, reuse: { checkoutId: r.id, clientSecret: pi.client_secret } }
     if (pi.status !== 'canceled') {
       try {
         await stripe.cancelPaymentIntent(keys, pi.id, { fetch: p.fetch })
@@ -411,7 +430,7 @@ async function retryable(p: Payments, ctx: RunActionCtx, checkoutId: string, wan
         throw err
       }
     }
-    await abandon()
+    await close()
   }
   return { original, reuse: null }
 }
@@ -441,26 +460,52 @@ async function createRetry(p: Payments, ctx: RunActionCtx, original: Checkout, p
   })
 }
 
-export async function retryOnSession(p: Payments, ctx: RunActionCtx, a: { checkoutId: string; expiresAt?: number; limitKey?: string }): Promise<{ checkoutId: string; clientSecret: string }> {
-  const { original, reuse } = await retryable(p, ctx, a.checkoutId, 'stripe')
-  if (reuse && 'clientSecret' in reuse) return reuse
-  const keys = p.stripeKeys()
-  const id = await createRetry(p, ctx, original, 'stripe', a.expiresAt, a.limitKey)
+/** A retry's payment at the processor. Another press may ask for it again under the same key (resume), so all of it comes from the row. */
+export async function startRetry(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<{ id: string; onPage: OnPagePayment }> {
+  const { id: checkoutId, description, amountCents, method, returnUrl, cancelUrl } = c
+  if (c.processor === 'paypal') {
+    const order = await createPaypalOrder(p, ctx, { checkoutId, description, amountCents, method, returnUrl, cancelUrl, onAppPage: true, requestId: `checkout-${checkoutId}` })
+    return { id: order.id, onPage: paypalPayment(p, order.id, returnUrl, null) }
+  }
+  // A charge first made at PayPal has no Stripe Customer; the payment then simply has none.
+  const pi = await stripe.createPaymentIntent(
+    p.stripeKeys(),
+    { app: p.app, checkoutId, amountCents, customer: c.stripeCustomerId ?? undefined, description, offSession: false },
+    { fetch: p.fetch, idempotencyKey: `checkout-${checkoutId}` },
+  )
+  if (!pi.client_secret) throw new Error('Stripe returned no client secret.')
+  return { id: pi.id, onPage: { processor: 'stripe', clientSecret: pi.client_secret, returnUrl } }
+}
+
+/** The retry still open, or a new one started. `returnUrl`: where PayPal's buttons come back to, kept on the row. */
+async function openRetry(
+  p: Payments,
+  ctx: RunActionCtx,
+  a: { checkoutId: string; expiresAt?: number; limitKey?: string },
+  processor: Processor,
+  returnUrl?: string,
+): Promise<{ checkoutId: string; onPage: OnPagePayment }> {
+  const { original, reuse } = await retryable(p, ctx, a.checkoutId, processor)
+  if (reuse) return reuse
+  const id = await createRetry(p, ctx, returnUrl ? { ...original, returnUrl, cancelUrl: returnUrl } : original, processor, a.expiresAt, a.limitKey)
   try {
-    // A charge first made at PayPal has no Stripe Customer; the payment then simply has none.
-    const pi = await stripe.createPaymentIntent(
-      keys,
-      { app: p.app, checkoutId: id, amountCents: original.amountCents, customer: original.stripeCustomerId ?? undefined, description: original.description, offSession: false },
-      { fetch: p.fetch, idempotencyKey: `checkout-${id}` },
-    )
-    await ctx.runMutation(p.component.checkouts.attach, { id, processorCheckoutId: pi.id })
-    if (!pi.client_secret) throw new Error('Stripe returned no client secret.')
-    return { checkoutId: id, clientSecret: pi.client_secret }
+    const c = await ctx.runQuery(p.component.checkouts.get, { id })
+    if (!c) throw new Error(`Checkout ${id} is gone.`)
+    const made = await startRetry(p, ctx, c)
+    await attachStarted(p, ctx, id, made.id)
+    return { checkoutId: id, onPage: made.onPage }
   } catch (err) {
     await ctx.runMutation(p.component.checkouts.failStart, { id, error: serverErrorText(err), now: Date.now() })
-    console.error(`payments: starting the on-session payment ${id} failed: ${serverErrorText(err)}`)
-    throw new ConvexError('Stripe couldn’t start the payment just now. Please try again in a moment.')
+    console.error(`payments: starting the ${processor} retry ${id} failed: ${serverErrorText(err)}`)
+    throw new ConvexError(`${processor === 'stripe' ? 'Stripe' : 'PayPal'} couldn’t start the payment just now. Please try again in a moment.`)
   }
+}
+
+export async function retryOnSession(p: Payments, ctx: RunActionCtx, a: { checkoutId: string; expiresAt?: number; limitKey?: string }): Promise<{ checkoutId: string; clientSecret: string }> {
+  p.stripeKeys()
+  const { checkoutId, onPage } = await openRetry(p, ctx, a, 'stripe')
+  if (onPage.processor !== 'stripe') throw new Error(`Retry ${checkoutId} isn’t Stripe’s.`)
+  return { checkoutId, clientSecret: onPage.clientSecret }
 }
 
 /** The same as retryOnSession, paid with PayPal's buttons (a PayPal account or a card) on the app's page. */
@@ -469,34 +514,18 @@ export async function retryWithPaypal(
   ctx: RunActionCtx,
   a: { checkoutId: string; returnPath: string; expiresAt?: number; limitKey?: string },
 ): Promise<{ checkoutId: string; embedded: { processor: 'paypal'; orderId: string; clientId: string; returnUrl: string } }> {
-  const { clientId } = p.paypalKeys()
+  p.paypalKeys()
   const returnUrl = p.url(a.returnPath)
-  const withToken = (orderId: string) => withParam(returnUrl, 'token', orderId)
-  const { original, reuse } = await retryable(p, ctx, a.checkoutId, 'paypal')
-  if (reuse && 'orderId' in reuse) return { checkoutId: reuse.checkoutId, embedded: { processor: 'paypal', orderId: reuse.orderId, clientId, returnUrl: withToken(reuse.orderId) } }
-  const id = await createRetry(p, ctx, original, 'paypal', a.expiresAt, a.limitKey)
-  try {
-    const order = await p.withPaypal(ctx, (call) =>
-      paypal.createOrder(
-        call,
-        { customId: tagFor(p.app, id), description: original.description, amountCents: original.amountCents, returnUrl, cancelUrl: returnUrl, brandName: p.options.brandName, embedded: true },
-        `checkout-${id}`,
-      ),
-    )
-    await ctx.runMutation(p.component.checkouts.attach, { id, processorCheckoutId: order.id })
-    return { checkoutId: id, embedded: { processor: 'paypal', orderId: order.id, clientId, returnUrl: withToken(order.id) } }
-  } catch (err) {
-    await ctx.runMutation(p.component.checkouts.failStart, { id, error: serverErrorText(err), now: Date.now() })
-    console.error(`payments: starting the PayPal payment ${id} failed: ${serverErrorText(err)}`)
-    throw new ConvexError('PayPal couldn’t start the payment just now. Please try again in a moment.')
-  }
+  const { checkoutId, onPage } = await openRetry(p, ctx, a, 'paypal', returnUrl)
+  if (onPage.processor !== 'paypal') throw new Error(`Retry ${checkoutId} isn’t PayPal’s.`)
+  return { checkoutId, embedded: { processor: 'paypal', orderId: onPage.orderId, clientId: onPage.clientId, returnUrl: withParam(returnUrl, 'token', onPage.orderId) } }
 }
 
 /**
  * A payment_intent.* webhook for an off- or on-session checkout. succeeded, processing and requires_action
  * (micro-deposits) settle (from a fresh read of the PaymentIntent). payment_failed: an accepted bank payment that bounced, or an
- * off-session charge declined, fails the checkout; on the app's page the buyer may simply try again,
- * so there it is only noted.
+ * off-session charge declined, fails the checkout, unless a fresh read says it is on its way or paid after all; on the app's
+ * page the buyer may simply try again, so there it is only noted.
  */
 export async function onIntentEvent(p: Payments, ctx: RunActionCtx, type: string, pi: StripePaymentIntent): Promise<'handled' | 'ignored' | 'foreign'> {
   const checkoutId = pi.metadata?.app === p.app ? pi.metadata.checkoutId : undefined
@@ -524,20 +553,29 @@ export async function onIntentEvent(p: Payments, ctx: RunActionCtx, type: string
     await settleIntent(p, ctx, c, fresh)
     return 'handled'
   }
-  const reason = pi.last_payment_error?.message ?? (c.status === 'processing' ? 'The bank payment failed.' : 'The payment was declined.')
-  // A payment waiting on micro-deposits has no payer on the page to try again: Stripe gave up on it (the component says why).
-  if (c.status === 'processing' || c.status === 'verifying' || c.kind === 'offSession') {
-    await ctx.runMutation(p.component.checkouts.settleFailed, {
-      id: c.id,
-      reason,
-      declined: true,
-      processorCheckoutId: pi.id,
-      ...stripeDecline(pi.last_payment_error),
-      verificationExpired: c.status === 'verifying',
-      now: Date.now(),
-    })
-  } else {
-    await ctx.runMutation(p.component.checkouts.noteError, { id: c.id, error: reason })
+  const reasonOf = (x: StripePaymentIntent) => x.last_payment_error?.message ?? (c.status === 'processing' ? 'The bank payment failed.' : 'The payment was declined.')
+  const onItsWay = c.status === 'processing' || c.status === 'verifying'
+  if (!onItsWay && c.kind !== 'offSession') {
+    await ctx.runMutation(p.component.checkouts.noteError, { id: c.id, error: reasonOf(pi) })
+    return 'handled'
   }
+  // Settled already (a declined charge fails from Stripe's answer): nothing to read Stripe for.
+  if (!onItsWay && c.status !== 'created' && c.status !== 'pending') return 'handled'
+  // An off-session charge records only the payment it is on, not in processorCheckoutId: another try's failure isn't this one's.
+  if (c.paymentRef && c.paymentRef !== pi.id) return 'ignored'
+  // Events come late and out of order, so this may be an earlier try's decline while the payer's next one is on its way, waits
+  // on micro-deposits or was paid: the PaymentIntent as it stands now decides. A read that fails throws, and Stripe sends the event again.
+  const fresh = await stripe.paymentIntentWithMethod(p.stripeKeys(), pi.id, { fetch: p.fetch })
+  if (await settleIntent(p, ctx, c, fresh)) return 'handled'
+  await ctx.runMutation(p.component.checkouts.settleFailed, {
+    id: c.id,
+    reason: reasonOf(fresh.last_payment_error ? fresh : pi),
+    declined: true,
+    processorCheckoutId: pi.id,
+    ...stripeDecline(fresh.last_payment_error ?? pi.last_payment_error),
+    // It has no payer on the page to try again: Stripe gave up on the deposits (the component says why).
+    verificationExpired: c.status === 'verifying',
+    now: Date.now(),
+  })
   return 'handled'
 }

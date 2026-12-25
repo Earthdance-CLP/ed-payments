@@ -8,6 +8,7 @@ import { mutation, query, type MutationCtx } from './_generated/server.js'
 import { COMMITTED_REFUND, loadCheckout, notifyHost, openIssue, refundViewOf, refundView, refundsOf } from './lib.js'
 import { dollars } from '../core/money.js'
 import { refundKey } from '../core/keys.js'
+import { idMayBeFormer, retired, whichRefund } from './refundMatch.js'
 import { hostData as hostDataValidator, processor } from './schema.js'
 
 async function loadRefund(ctx: MutationCtx, id: string): Promise<Doc<'refunds'>> {
@@ -143,9 +144,18 @@ export const begin = mutation({
     const left = await remaining(ctx, c, r._id)
     if (r.amountCents > left) throw new ConvexError(`Only ${dollars(left)} is left to refund on this payment.`)
     // A refund the processor refused is a new attempt under a new key; otherwise the same key, so a
-    // repeat can never refund twice.
-    const attempts = (r.attempts ?? 0) + (r.status === 'failed' ? 1 : 0)
-    await ctx.db.patch(r._id, { status: 'sending', error: undefined, attempts, updatedAt: now, approvedBy: r.approvedBy ?? (r.status === 'requested' ? by : undefined) })
+    // repeat can never refund twice. The refused attempt's refund, if it made one, isn't this attempt's.
+    const again = r.status === 'failed'
+    const attempts = (r.attempts ?? 0) + (again ? 1 : 0)
+    await ctx.db.patch(r._id, {
+      status: 'sending',
+      ...(again ? retired(r) : {}),
+      error: undefined,
+      attempts,
+      updatedAt: now,
+      lastCheckedAt: now,
+      approvedBy: r.approvedBy ?? (r.status === 'requested' ? by : undefined),
+    })
     const key = refundKey(r._id, attempts)
     return { state: 'send' as const, refundId: r._id, key, checkoutId: c._id, app: c.app, processor: c.processor, paymentRef: c.paymentRef, amountCents: r.amountCents }
   },
@@ -155,11 +165,13 @@ export const begin = mutation({
  * After the processor call. ok + done: sent, counted, the host told. ok but the processor says it is
  * still pending: stays sending with its id (sweep or a webhook finishes it). Unknown (the call timed
  * out or the processor was down): stays sending, so sweep sends again under the same key. Not ok:
- * the processor refused; failed, and may be sent again as a new attempt.
+ * the processor refused; failed, and may be sent again as a new attempt. `key` is the one it was sent
+ * under: an answer to an earlier attempt, coming after the refund was sent again, says nothing of this one.
  */
 export const finish = mutation({
   args: {
     refundId: v.string(),
+    key: v.optional(v.string()),
     ok: v.boolean(),
     done: v.boolean(),
     unknown: v.optional(v.boolean()),
@@ -168,9 +180,9 @@ export const finish = mutation({
     now: v.number(),
   },
   returns: v.null(),
-  handler: async (ctx, { refundId, ok, done, unknown, processorRefundId, error, now }) => {
+  handler: async (ctx, { refundId, key, ok, done, unknown, processorRefundId, error, now }) => {
     const r = await loadRefund(ctx, refundId)
-    if (r.status !== 'sending') return null
+    if (r.status !== 'sending' || (key !== undefined && key !== refundKey(r._id, r.attempts ?? 0))) return null
     if (unknown) {
       await ctx.db.patch(r._id, { error: error ?? 'The processor didn’t answer; it will be asked again.', updatedAt: now })
       return null
@@ -214,7 +226,8 @@ export const markManual = mutation({
     notDisputed(c)
     const left = await remaining(ctx, c, r._id)
     if (r.amountCents > left) throw new ConvexError(`Only ${dollars(Math.max(left, 0))} is left unrefunded on this payment; check the processor before marking this one done.`)
-    await ctx.db.patch(r._id, { status: 'manual', approvedBy: r.approvedBy ?? by, note: note?.trim() || undefined, sentAt: now, updatedAt: now })
+    // A failed attempt's refund isn't this one: its id gives way to the one made by hand, if the processor has it.
+    await ctx.db.patch(r._id, { status: 'manual', ...(r.status === 'failed' ? retired(r) : {}), approvedBy: r.approvedBy ?? by, note: note?.trim() || undefined, sentAt: now, updatedAt: now })
     await counted(ctx, r, now)
     return null
   },
@@ -232,10 +245,9 @@ export const dismiss = mutation({
 })
 
 /**
- * A refund seen at the processor (webhook, sweep or the nightly comparison). Matches, in order: the
- * row with this processor refund id; the row the library tagged it with (`refundId`, from Stripe
- * metadata or PayPal custom_id); a manual row of the same amount not yet linked. Otherwise a new
- * external row. Returns foreign when no checkout has this payment reference.
+ * A refund seen at the processor (webhook, sweep or the nightly comparison), put on the row it is
+ * (whichRefund; `refundId` is the row the library tagged it with, from Stripe metadata or PayPal
+ * custom_id) or a new external one. Returns foreign when no checkout has this payment reference.
  */
 export const recordExternal = mutation({
   args: {
@@ -256,20 +268,9 @@ export const recordExternal = mutation({
       .first()
     if (!c || c.processor !== a.processor) return 'foreign'
     const rows = await refundsOf(ctx, c._id)
-    const tagged = a.refundId ? ctx.db.normalizeId('refunds', a.refundId) : null
-    // A refund done by hand, now seen at the processor: linked only once the processor's is done, as one still pending may
-    // yet fail (refunding nothing); until then it is left alone, neither linked nor recorded beside the hand one.
-    const byHand = a.state === 'failed' ? undefined : rows.find((r) => r.status === 'manual' && !r.processorRefundId && r.amountCents === a.amountCents)
-    const known = rows.find((r) => r.processorRefundId === a.processorRefundId) ?? rows.find((r) => r._id === tagged)
-    if (!known && byHand && a.state === 'pending') return 'unchanged'
-    const match =
-      known ??
-      byHand ??
-      // A request carrying the app's notes, made in the dashboard instead of sent from here: it is that
-      // refund, so the notes reach on.refunded (an external row would be counted without them).
-      (a.state === 'failed' ? undefined : rows.find((r) => r.hostData && (r.status === 'requested' || r.status === 'approved') && !r.processorRefundId && r.amountCents === a.amountCents))
-    if (!match) {
-      if (a.state === 'failed') return 'unchanged'
+    const match = whichRefund(rows, { processorRefundId: a.processorRefundId, amountCents: a.amountCents, state: a.state, tagged: a.refundId })
+    if (match === 'none') return 'unchanged'
+    if (match === 'new') {
       const done = a.state === 'done'
       const id = await ctx.db.insert('refunds', {
         checkoutId: c._id,
@@ -280,6 +281,7 @@ export const recordExternal = mutation({
         processorRefundId: a.processorRefundId,
         createdAt: a.now,
         updatedAt: a.now,
+        lastCheckedAt: a.now,
         sentAt: done ? a.now : undefined,
       })
       const row = await ctx.db.get(id)
@@ -323,18 +325,24 @@ export const recordExternal = mutation({
       return 'updated'
     }
     if (match.status === 'sent' || match.status === 'dismissed') return 'unchanged'
+    const former = match.processorRefundId === a.processorRefundId ? {} : retired(match)
     if (a.state === 'pending') {
       if (match.processorRefundId === a.processorRefundId && match.status === 'sending') return 'unchanged'
       // On its way after all: sending again, so sweep keeps asking until it is done or failed.
-      await ctx.db.patch(match._id, { status: 'sending', processorRefundId: a.processorRefundId, error: undefined, updatedAt: a.now })
+      await ctx.db.patch(match._id, { status: 'sending', ...former, processorRefundId: a.processorRefundId, error: undefined, updatedAt: a.now, lastCheckedAt: a.now })
       return 'updated'
     }
     if (a.state === 'failed') {
+      if (idMayBeFormer(match)) {
+        // It may be the attempt before the one being sent that failed: let go of its id, and the sweep looks for the current one.
+        await ctx.db.patch(match._id, { ...retired(match), updatedAt: a.now })
+        return 'updated'
+      }
       await ctx.db.patch(match._id, { status: 'failed', processorRefundId: a.processorRefundId, error: 'The processor reports the refund failed.', updatedAt: a.now })
       return 'updated'
     }
     // Done: whatever state it was in (sending, requested, approved, failed), the money went back.
-    await ctx.db.patch(match._id, { status: 'sent', processorRefundId: a.processorRefundId, sentAt: a.now, updatedAt: a.now, error: undefined })
+    await ctx.db.patch(match._id, { status: 'sent', ...former, processorRefundId: a.processorRefundId, sentAt: a.now, updatedAt: a.now, error: undefined })
     await counted(ctx, match, a.now)
     return 'updated'
   },
@@ -360,16 +368,27 @@ export const listOpen = query({
   },
 })
 
-/** Refunds left sending since before a time, for sweep to ask the processor about. */
+/** Refunds left sending that the processor wasn't asked about since a time, longest first, for sweep to ask about. */
 export const stuck = query({
   args: { before: v.number(), limit: v.number() },
   returns: v.array(refundView),
   handler: async (ctx, { before, limit }) => {
     const rows = await ctx.db
       .query('refunds')
-      .withIndex('by_status', (q) => q.eq('status', 'sending').lt('updatedAt', before))
+      .withIndex('by_status_lastCheckedAt', (q) => q.eq('status', 'sending').lt('lastCheckedAt', before))
       .take(limit)
     return rows.map(refundViewOf)
+  },
+})
+
+/** The sweep is about to ask about a refund: noted first, so one that can't be read leaves stuck's range too. */
+export const noteChecked = mutation({
+  args: { refundId: v.string(), now: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { refundId, now }) => {
+    const r = await loadRefund(ctx, refundId)
+    if (r.status === 'sending') await ctx.db.patch(r._id, { lastCheckedAt: now })
+    return null
   },
 })
 

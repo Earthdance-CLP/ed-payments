@@ -39,4 +39,4 @@ export const payments = definePayments(components.payments, {
 // Convex registers only top-level exports, so the generated functions are listed by name. The admin
 // page's are in paymentsAdmin.ts.
 export const { sweep, reconcile, cleanup, issuesDigest, charge, schedules } = payments.worker()
-export const { completeReturn, quoteInputs, paypalClientId } = payments.publicApi()
+export const { completeReturn, cancelCheckout, quoteInputs, paypalClientId } = payments.publicApi()

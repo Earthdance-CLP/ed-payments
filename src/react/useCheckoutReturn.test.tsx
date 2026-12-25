@@ -1,16 +1,19 @@
 // @vitest-environment happy-dom
-import { act, cleanup, render, renderHook, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { ConvexError } from 'convex/values'
 import { StrictMode } from 'react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { CheckoutVerifying } from './CheckoutVerifying.js'
 import type { Verification } from '../client/index.js'
-import type { CompleteReturnRef } from './types.js'
+import type { CancelCheckoutRef, CompleteReturnRef } from './types.js'
 import { checkoutReturnToken, useCheckoutReturn } from './useCheckoutReturn.js'
 
 type Answer = { status: string; purpose: string; ref: { type: string; id: string }; verification?: Verification } | null
 const completeReturn = vi.fn<(a: { processor: string; token: string }) => Promise<Answer>>()
 
-vi.mock('convex/react', () => ({ useAction: () => completeReturn }))
+const cancelCheckout = vi.fn<(a: { checkoutId: string; verifying?: boolean }) => Promise<{ status: string } | null>>()
+
+vi.mock('convex/react', () => ({ useAction: (fn: string) => (fn === 'cancelCheckout' ? cancelCheckout : completeReturn) }))
 
 const ref = 'payments:completeReturn' as unknown as CompleteReturnRef
 const paid: Answer = { status: 'paid', purpose: 'order', ref: { type: 'order', id: 'o1' } }
@@ -18,6 +21,7 @@ const paid: Answer = { status: 'paid', purpose: 'order', ref: { type: 'order', i
 afterEach(() => {
   cleanup()
   completeReturn.mockReset()
+  cancelCheckout.mockReset()
 })
 
 /** A promise the test settles when it wants, so a call can be in flight across renders. */
@@ -102,6 +106,79 @@ test('CheckoutVerifying says what to do with Stripe’s link and the deadline, i
   const reworded = render(<CheckoutVerifying verification={{ ...verification }} words={{ heading: 'Almost there', link: 'Go to Stripe' }} />)
   expect(reworded.getByRole('heading').textContent).toBe('Almost there')
   expect(reworded.getByRole('link').textContent).toBe('Go to Stripe')
+})
+
+/** An app's return page: the verifying state with a way out, any other state named. */
+function ReturnPage({ token }: { token: string }) {
+  const r = useCheckoutReturn(ref, { processor: 'stripe', token })
+  if (r.state !== 'verifying') return <p>state: {r.state}</p>
+  return <CheckoutVerifying verification={r.verification} giveUp={{ cancelCheckout: 'cancelCheckout' as unknown as CancelCheckoutRef, checkoutId: 'co_1', onDone: r.retry }} />
+}
+
+test('CheckoutVerifying offers no way out unless the app gives it one', () => {
+  render(<CheckoutVerifying verification={null} />)
+  expect(screen.queryByRole('button')).toBeNull()
+})
+
+test.each([
+  ['abandoned', 'cancelled'],
+  ['processing', 'processing'],
+])('verifying: the payer gives the bank payment up, asked twice, and the page says how it stands: %s', async (status, state) => {
+  completeReturn.mockResolvedValueOnce({ ...paid, status: 'verifying' }).mockResolvedValueOnce({ ...paid, status })
+  cancelCheckout.mockResolvedValue({ status })
+  render(<ReturnPage token={`pi_${status}`} />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Pay another way instead' }))
+  expect(screen.getByText(/Nothing has been taken/)).toBeTruthy()
+  expect(cancelCheckout).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel this bank payment?' }))
+  expect(await screen.findByText(`state: ${state}`)).toBeTruthy()
+  expect(cancelCheckout).toHaveBeenCalledWith({ checkoutId: 'co_1', verifying: true })
+})
+
+test('verifying: a payment that couldn’t be cancelled says why, and is still waiting', async () => {
+  completeReturn.mockResolvedValue({ ...paid, status: 'verifying' })
+  cancelCheckout.mockRejectedValueOnce(new ConvexError('Stripe couldn’t be reached just now, so this payment wasn’t cancelled.')).mockResolvedValueOnce(null)
+  render(<ReturnPage token="pi_refused" />)
+  const giveUp = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Pay another way instead' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel this bank payment?' }))
+  }
+  await giveUp()
+  expect((await screen.findByRole('alert')).textContent).toBe('Stripe couldn’t be reached just now, so this payment wasn’t cancelled.')
+  await giveUp()
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('This payment couldn’t be cancelled here. It is still waiting for the deposits.'))
+  expect(completeReturn).toHaveBeenCalledTimes(1)
+})
+
+test('verifying: a cancel whose answer never came may have worked, so the page doesn’t say it still waits and offers to check again', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  completeReturn.mockResolvedValueOnce({ ...paid, status: 'verifying' }).mockResolvedValueOnce({ ...paid, status: 'abandoned' })
+  cancelCheckout.mockRejectedValueOnce(new Error('Connection lost while action was in flight'))
+  render(<ReturnPage token="pi_lost" />)
+  fireEvent.click(await screen.findByRole('button', { name: 'Pay another way instead' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel this bank payment?' }))
+  expect((await screen.findByRole('alert')).textContent).toBe('We couldn’t tell whether this payment was cancelled.')
+  expect(screen.queryByText(/still waiting/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }))
+  expect(await screen.findByText('state: cancelled')).toBeTruthy()
+})
+
+test('verifying: a double-click only asks the question; a click after it, or the keyboard, answers it', async () => {
+  completeReturn.mockResolvedValue({ ...paid, status: 'verifying' })
+  cancelCheckout.mockResolvedValue(null)
+  render(<ReturnPage token="pi_double" />)
+  const button = await screen.findByRole('button', { name: 'Pay another way instead' })
+  // A browser counts the clicks of a double-click in detail; a press of Enter or Space has 0.
+  fireEvent.click(button, { detail: 1 })
+  fireEvent.click(button, { detail: 2 })
+  expect(button.textContent).toBe('Cancel this bank payment?')
+  expect(cancelCheckout).not.toHaveBeenCalled()
+  fireEvent.click(button, { detail: 1 })
+  await waitFor(() => expect(cancelCheckout).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(button.hasAttribute('disabled')).toBe(false))
+  fireEvent.click(button, { detail: 0 })
+  fireEvent.click(button, { detail: 0 })
+  await waitFor(() => expect(cancelCheckout).toHaveBeenCalledTimes(2))
 })
 
 test('a failed call is an error that retry asks again', async () => {

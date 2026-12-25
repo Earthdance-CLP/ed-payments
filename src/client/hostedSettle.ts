@@ -14,6 +14,9 @@ const PAID_OR_PENDING: ReadonlySet<string> = new Set(['COMPLETED', 'PENDING', 'P
 /** Whether an order's capture took money (or is taking it); a declined or failed capture, or none, did not. */
 export const orderPaid = (order: PaypalOrder) => PAID_OR_PENDING.has(orderCapture(order)?.status ?? '')
 
+/** Paid with PayPal's buttons or fields on the app's page, whose every press asks the server for the order: it can go on under a new one. An embedded checkout's page keeps the order it was given. */
+const onAppPage = (c: Checkout) => c.kind === 'onPage' || c.kind === 'onSession'
+
 /** PayPal's issues when an order can't be paid again (too many tries on it, or it ran out); a new order can be. */
 const ORDER_SPENT: ReadonlySet<string> = new Set(['MAX_NUMBER_OF_PAYMENT_ATTEMPTS_EXCEEDED', 'ORDER_EXPIRED'])
 
@@ -132,14 +135,14 @@ export async function settlePaypalOrder(p: Payments, ctx: RunActionCtx, checkout
   }
   // A saved method's charge declined later (a pending capture, then PAYMENT.CAPTURE.DECLINED) marks the method too.
   const c = await ctx.runQuery(p.component.checkouts.get, { id: checkoutId })
-  // On the app's page, in time, a declined capture of the checkout's own order goes on under a new order
-  // (a webhook after a capture that never answered); one of an order it has moved on from changes nothing.
-  if (c?.kind === 'onPage' && (c.status === 'pending' || c.status === 'created')) {
-    if (order.id && c.processorCheckoutId && order.id !== c.processorCheckoutId) return null
-    if (c.expiresAt > Date.now()) {
-      await orderSpent(p, ctx, c)
-      return null
-    }
+  // Word of a declined capture can come late. One of an order the checkout has moved on from, or of an earlier capture than
+  // the one on its way, changes nothing.
+  if (c && order.id && c.processorCheckoutId && order.id !== c.processorCheckoutId) return null
+  if (c?.status === 'processing' && c.paymentRef && capture.id !== c.paymentRef) return null
+  // On the app's page, in time, a declined capture goes on under a new order (a webhook after a capture that never answered).
+  if (c && onAppPage(c) && (c.status === 'pending' || c.status === 'created') && c.expiresAt > Date.now()) {
+    await orderSpent(p, ctx, c)
+    return null
   }
   return await ctx.runMutation(p.component.checkouts.settleFailed, {
     id: checkoutId,
@@ -236,7 +239,7 @@ export async function saveForSchedule(p: Payments, ctx: RunActionCtx, checkoutId
 export async function capturePaypal(p: Payments, ctx: RunActionCtx, checkoutId: string, orderId: string, by: 'buyer' | 'background'): Promise<'declined' | 'reordered' | undefined> {
   const c = await ctx.runQuery(p.component.checkouts.get, { id: checkoutId })
   if (c?.status !== 'pending' && c?.status !== 'created') return undefined
-  // An order an on-page checkout replaced (reorder) is never captured: only the checkout's own order pays it.
+  // An order a checkout replaced (reorder) is never captured: only the checkout's own order pays it.
   if (c.processorCheckoutId && c.processorCheckoutId !== orderId) return undefined
   if (by === 'background' && c.paypalDeclinedAt !== null) return 'declined'
   // Taken before PayPal is asked, so the buyer's cancel can't close it while the money is being
@@ -245,8 +248,8 @@ export async function capturePaypal(p: Payments, ctx: RunActionCtx, checkoutId: 
   if (!(await ctx.runMutation(p.component.checkouts.claimCapture, { id: checkoutId, orderId, now: Date.now() })).claimed) return undefined
   // Per order, as a re-ordered checkout's new order must not get the old one's answer replayed.
   const requestId = by === 'buyer' ? `capture-${orderId}-${Date.now().toString(36)}` : `capture-${orderId}`
-  // A new order only for an on-page checkout still in time; an expired one is left for the sweep to close.
-  const spent = c.kind === 'onPage' && c.expiresAt > Date.now() ? ('spent' as const) : ('declined' as const)
+  // A new order only for a checkout on the app's page still in time; an expired one is left for the sweep to close.
+  const spent = onAppPage(c) && c.expiresAt > Date.now() ? ('spent' as const) : ('declined' as const)
   const captured = await p.withPaypal(ctx, async (call) => {
     try {
       return await paypal.captureOrder(call, orderId, requestId)
@@ -266,7 +269,7 @@ export async function capturePaypal(p: Payments, ctx: RunActionCtx, checkoutId: 
   // DECLINED, and PayPal then takes no other card on that order (order-card-capture-declined.json); a
   // capture refused as already made, with nothing paid, is the same order. On the app's page the
   // payment goes on under a new order, as for a spent one.
-  const order = c.kind === 'onPage' && captured && typeof captured === 'object' && !orderPaid(captured) ? spent : captured
+  const order = onAppPage(c) && captured && typeof captured === 'object' && !orderPaid(captured) ? spent : captured
   if (order === 'spent') return await orderSpent(p, ctx, c)
   // No money moved: the claim goes. A capture that threw keeps it, as its outcome is unknown; once
   // stale, cancel asks PayPal before closing the checkout.
@@ -280,7 +283,7 @@ export async function capturePaypal(p: Payments, ctx: RunActionCtx, checkoutId: 
 }
 
 /**
- * An on-page checkout's PayPal order took no money and won't take another card (spent, or a declined
+ * A PayPal order paid on the app's page took no money and won't take another card (spent, or a declined
  * capture): no money moved, so the claim goes, and the payer's next press pays a new order under the
  * same checkout (no start counted).
  */

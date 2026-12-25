@@ -133,6 +133,9 @@ export const issueKind = v.union(
   v.literal('webhook_refused'),
 )
 
+/** The payer's own rate-limit key a start was counted against (the app's limitKey, the signed-in user, or the email), and its window. */
+export const startLimit = v.object({ key: v.string(), windowMs: v.number() })
+
 export default defineSchema({
   checkouts: defineTable({
     app: v.string(),
@@ -186,6 +189,8 @@ export default defineSchema({
      * off-session charge handed to a person (until they retry it), or an old failed checkout kept with its refund.
      */
     parkedAt: v.optional(v.number()),
+    /** What its start counted against its payer, handed back when they close it. Unset on checkouts made before it was kept, retries and charges. */
+    startLimit: v.optional(startLimit),
     /** The buyer closed it (cancelCheckout): money that arrives anyway is owed back, not kept. */
     cancelledByBuyerAt: v.optional(v.number()),
     /**
@@ -221,6 +226,7 @@ export default defineSchema({
     lastError: v.optional(v.string()),
   })
     .index('by_status_parked_expiresAt', ['status', 'parkedAt', 'expiresAt'])
+    .index('by_status_parked_settledAt', ['status', 'parkedAt', 'settledAt'])
     .index('by_processorCheckoutId', ['processorCheckoutId'])
     .index('by_paymentRef', ['paymentRef'])
     .index('by_ref', ['ref.type', 'ref.id'])
@@ -389,12 +395,20 @@ export default defineSchema({
     /** Who asked and who approved, as the host names them. */
     requestedBy: v.optional(v.string()),
     approvedBy: v.optional(v.string()),
+    /** The current attempt's refund at the processor. */
     processorRefundId: v.optional(v.string()),
+    /**
+     * The refunds of earlier attempts, which the processor failed but still lists (with this row's tag): news of one
+     * changes nothing. Set from the first time the refund is sent again.
+     */
+    formerRefundIds: v.optional(v.array(v.string())),
     note: v.optional(v.string()),
     error: v.optional(v.string()),
     createdAt: v.number(),
-    /** When it last changed status; sweep asks the processor about refunds left sending. */
+    /** When it last changed status. */
     updatedAt: v.number(),
+    /** sending: when the processor was last asked about it (sent, or the sweep about to read it), so the sweep takes the longest unasked first. */
+    lastCheckedAt: v.optional(v.number()),
     sentAt: v.optional(v.number()),
     /**
      * Sends the processor refused outright. Each new attempt gets its own idempotency key, because the
@@ -405,6 +419,7 @@ export default defineSchema({
   })
     .index('by_checkout', ['checkoutId'])
     .index('by_status', ['status', 'updatedAt'])
+    .index('by_status_lastCheckedAt', ['status', 'lastCheckedAt'])
     .index('by_processorRefundId', ['processorRefundId']),
 
   /**

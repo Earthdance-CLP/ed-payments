@@ -7,7 +7,7 @@
 import { useAction } from 'convex/react'
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react'
 import type { EmbeddedPayment } from '../client/index.js'
-import { Fallback, loadScript, paypalSdkUrl, useReportBusy, useReportLoad, useSlow, type Load } from './embedded.js'
+import { Fallback, loadScript, paypalSdkUrl, useReportLoad, useReportPress, useSlow, type Load } from './embedded.js'
 import { payerMessage } from './errors.js'
 import { navigateTo, useLatest } from './hooks.js'
 import type { CompleteReturnRef } from './types.js'
@@ -104,7 +104,7 @@ function RenderedButton(a: PaypalButtonProps) {
       if (live) setError(note)
     }
     const { sdk, makes, paypalOnly, style } = latest.current
-    const { create, ...handlers } = pressCallbacks(latest, say)
+    const { create, close, ...handlers } = pressCallbacks(latest, say)
     sdk().then(
       (paypal) => {
         if (!live || !box.current) return
@@ -124,6 +124,7 @@ function RenderedButton(a: PaypalButtonProps) {
     )
     return () => {
       live = false
+      close()
       void rendered?.close?.().catch(() => {})
     }
   }, [latest])
@@ -143,7 +144,7 @@ function RenderedButton(a: PaypalButtonProps) {
 /**
  * The callbacks PayPal's button calls for one rendering, read from the latest props when called, and what a press leaves
  * for the next callback: why its start threw, and whether PayPal is restarting after a decline. `say` sets the note under
- * the button.
+ * the button. `close` ends a press the button is taken away in, as PayPal then calls nothing back.
  */
 function pressCallbacks(latest: RefObject<PaypalButtonProps>, say: (note: string | null) => void) {
   // Why this press's start threw, if it did: refused by the page (nothing is said, the button shows it), or the app's
@@ -151,7 +152,17 @@ function pressCallbacks(latest: RefObject<PaypalButtonProps>, say: (note: string
   let pressFailed: { refused: true } | { said: string } | null = null
   // Set while PayPal restarts after a decline: its restart may ask for the order again, and the note under the button stays.
   let restarting = false
-  const pressing = (now: boolean) => latest.current.onPress?.(now)
+  let pressed = false
+  let closed = false
+  const pressing = (now: boolean) => {
+    if (closed) return
+    pressed = now
+    latest.current.onPress?.(now)
+  }
+  const close = () => {
+    if (pressed) pressing(false)
+    closed = true
+  }
   const create = async () => {
     pressFailed = null
     if (latest.current.disabled || latest.current.refused?.()) {
@@ -202,28 +213,29 @@ function pressCallbacks(latest: RefObject<PaypalButtonProps>, say: (note: string
       say(latest.current.words.problem)
     } else if ('said' in pressFailed) say(pressFailed.said)
   }
-  return { create, onApprove, onCancel, onError }
+  return { create, onApprove, onCancel, onError, close }
 }
 
-export type Capture = (a: { processor: 'paypal'; token: string }) => Promise<{ status: string; declined?: true } | null>
+export type Capture = (a: { processor: 'paypal'; token: string }) => Promise<{ status: string; declined?: true; reordered?: true } | null>
 
 /**
  * How a capture after PayPal's approval came out, for every PayPal payment on the page (the buttons and the card fields).
- * declined: PayPal declined what the payer chose, so they may try again here. failed: the checkout failed (an order made at
+ * declined: PayPal declined what the payer chose, so they may try again here. reordered: declined too, and the checkout
+ * has a new order, which the app's start gives at the next press: this one can't be paid any more. failed: the checkout failed (an order made at
  * the press is simply made again at the next one). unknown_or_paid: paid, an error or no answer, for the order's return
  * page, which asks the server how it stands: a capture whose answer was lost may well have taken the money, and a payer
  * told it failed would pay again.
  */
-export type CaptureOutcome = 'declined' | 'failed' | 'unknown_or_paid'
+export type CaptureOutcome = 'declined' | 'reordered' | 'failed' | 'unknown_or_paid'
 
 export async function captureOutcome(capture: Capture, orderId: string): Promise<CaptureOutcome> {
-  let r: { status: string; declined?: true } | null = null
+  let r: Awaited<ReturnType<Capture>> = null
   try {
     r = await capture({ processor: 'paypal', token: orderId })
   } catch {
     return 'unknown_or_paid'
   }
-  if (r?.declined) return 'declined'
+  if (r?.declined) return r.reordered ? 'reordered' : 'declined'
   return r?.status === 'failed' ? 'failed' : 'unknown_or_paid'
 }
 
@@ -236,8 +248,8 @@ export type PaypalOrder = { orderId: string; returnUrl: string }
 /**
  * PayPal's button paying an order, captured with the app's completeReturn on approval. The order is either made before
  * the page showed (an embedded checkout) or made at each press by the app's start. A decline is said and the payer stays:
- * a made order is restarted by PayPal on the same order (where PayPal can't, and when the checkout failed, which a made
- * order can't recover from, the payer goes to the return page); an order made at the press is simply made again at the
+ * a made order is restarted by PayPal on the same order (where PayPal can't, when the checkout moved to a new order, as a
+ * retry's does, and when it failed, the payer goes to the return page, which lets them start again); an order made at the press is simply made again at the
  * next press, so a failed checkout is said like a decline. Once paid, or gone to the return page to find out, no press
  * starts another payment.
  */
@@ -264,7 +276,8 @@ export function PaypalCaptureButton(a: {
   const capturing = useRef(false)
   const [paying, setPaying] = useState(false)
   const [pressing, setPressing] = useState(false)
-  useReportBusy(pressing || paying, a.onBusy)
+  const inFlight = useRef<Promise<CaptureOutcome> | null>(null)
+  useReportPress(pressing || paying, a.onBusy, inFlight)
   const busy = (now: boolean) => {
     capturing.current = now
     setPaying(now)
@@ -292,10 +305,13 @@ export function PaypalCaptureButton(a: {
       approve={async (orderId, actions, say) => {
         const paid = made ?? pressed.current
         busy(true)
-        const outcome = await captureOutcome(capture, orderId).finally(() => busy(false))
-        if (outcome === 'declined' || (outcome === 'failed' && !made)) {
+        inFlight.current = captureOutcome(capture, orderId)
+        const outcome = await inFlight.current
+        inFlight.current = null
+        busy(false)
+        if (outcome !== 'unknown_or_paid') {
           if (!made) return say(PAYPAL_DECLINED_NOTE)
-          if (actions.restart) {
+          if (outcome === 'declined' && actions.restart) {
             say(PAYPAL_DECLINED_NOTE)
             return await actions.restart()
           }

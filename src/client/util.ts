@@ -1,6 +1,6 @@
 import { ConvexError, type Value } from 'convex/values'
 import { dollars } from '../core/money.js'
-import type { Payer, Processor } from '../core/types.js'
+import { ProcessorError, type Payer, type Processor } from '../core/types.js'
 
 /** What a PayPal checkout's lastError says once PayPal declined what the buyer chose (paypalDeclinedAt marks it; capturePaypal). */
 export const PAYPAL_DECLINED = 'PayPal declined the card or account the buyer chose; waiting for them to choose another.'
@@ -55,6 +55,15 @@ const dataText = (data: unknown) => (typeof data === 'object' && data !== null &
 
 /** @deprecated Use serverErrorText. remove-after: 2027-03-01 once ed-schedule and ed-market import serverErrorText. */
 export const errorText = serverErrorText
+
+/** The caller's own key among a call's rate limits (Payments.limits), not the one everyone shares. */
+export function ownLimit(limits: { key: string; windowMs: number }[] | undefined) {
+  const own = limits?.find((l) => !l.key.endsWith(':all'))
+  return own && { key: own.key, windowMs: own.windowMs }
+}
+
+/** A 4xx that says the request is wrong, not that the app's token, too many requests or the network is. */
+export const refusesRequest = (err: unknown): err is ProcessorError => err instanceof ProcessorError && err.status >= 400 && err.status < 500 && ![401, 403, 408, 429].includes(err.status)
 
 export type RefundState = 'done' | 'pending' | 'failed'
 

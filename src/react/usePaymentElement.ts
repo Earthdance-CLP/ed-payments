@@ -2,7 +2,7 @@
 // in place does (elements.update keeps what the payer typed), anything else mounts the element again.
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { loadScript, STRIPE_JS, useSlow, type Load } from './embedded.js'
-import { useLatest } from './hooks.js'
+import { useHeld, useLatest } from './hooks.js'
 import {
   defaultValuesFor,
   ELEMENT_OPTIONS,
@@ -45,7 +45,7 @@ export interface PaymentElementProps {
  */
 export function usePaymentElement({
   publishableKey,
-  options: { amount, ...options },
+  options: { amount: amountNow, ...options },
   appearance,
   onChange = () => {},
   element = ELEMENT_OPTIONS,
@@ -53,6 +53,8 @@ export function usePaymentElement({
   hold = false,
   payer,
 }: PaymentElementProps) {
+  // The payment being confirmed was made for the amount the form had at the press.
+  const amount = useHeld(amountNow, hold)
   // Set as soon as they are made, so a new appearance reaches a form still loading.
   const elementsRef = useRef<Elements | null>(null)
   const elementRef = useRef<PaymentElement | null>(null)
@@ -150,7 +152,6 @@ function elementsOptionsNow(optionsKey: string, inPlace: boolean, now: Now): Str
   }
 }
 
-/** Loads Stripe.js and mounts the element in `box` while `mountable`; `form` is set once Stripe says it is ready. */
 /** The refs a mount sets: the Elements and element made, the in-place settings and the defaults they were made with. */
 type MountRefs = {
   elementsRef: RefObject<Elements | null>
@@ -159,6 +160,7 @@ type MountRefs = {
   defaultsShownRef: RefObject<string | null>
 }
 
+/** Loads Stripe.js and mounts the element in `box` while `mountable`; `form` is set once Stripe says it is ready. */
 function useMountedElement(mount: Mount, refs: MountRefs, latest: RefObject<Now>) {
   const { elementsRef, elementRef, shownRef, defaultsShownRef } = refs
   const box = useRef<HTMLDivElement>(null)

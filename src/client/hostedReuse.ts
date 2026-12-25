@@ -5,7 +5,7 @@ import { getOrderOrNull, orderCapture } from '../core/paypal.js'
 import { VERIFYING_SENTENCE, stripe } from '../core/stripe.js'
 import { ProcessorError, type Method, type Payer, type Processor, type Ref } from '../core/types.js'
 import type { Checkout, CheckoutStatus, NewRef, OnPagePayment, Payments, RunActionCtx, StartArgs } from './index.js'
-import { REUSABLE_INTENT, settleIntent } from './saved.js'
+import { REUSABLE_INTENT, settleIntent, startRetry } from './saved.js'
 import { createPaypalOrder, microdeposits, paypalPayment, startPaypal, startStripe } from './hosted.js'
 import { cancel } from './hostedReturn.js'
 import { orderPaid, settlePaypalOrder } from './hostedSettle.js'
@@ -13,7 +13,10 @@ import { anchorDayOf } from '../core/schedule.js'
 import { cleanPayer, refuse, serverErrorText } from './util.js'
 import { sameValue } from '../core/values.js'
 
-/** A new PayPal order for an on-page checkout, under the same checkout: no new start is counted. Returns its id, or null when the checkout has moved on. */
+/** Whether paying a checkout saves its method for a schedule: only a first payment's does (a retry of a schedule's charge names the schedule too, and saves nothing). */
+const savesMethod = (c: Checkout) => c.kind === 'onPage' && !!c.scheduleId
+
+/** A new PayPal order for a checkout paid on the app's page (onPage, or onSession's retry), under the same checkout: no new start is counted. Returns its id, or null when the checkout has moved on. */
 export async function reorder(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<string | null> {
   const paypalCustomerId = await schedulePaypalCustomer(p, ctx, c)
   const order = await createPaypalOrder(
@@ -30,7 +33,7 @@ export async function reorder(p: Payments, ctx: RunActionCtx, c: Checkout): Prom
       requestId: `checkout-${c.id}-${Date.now().toString(36)}`,
       payerName: c.payer.name,
     },
-    c.scheduleId ? { paypalCustomerId } : undefined,
+    savesMethod(c) ? { paypalCustomerId } : undefined,
   )
   const r = await ctx.runMutation(p.component.checkouts.reorder, { id: c.id, processorCheckoutId: order.id, now: Date.now() })
   return r.outcome === 'reordered' ? order.id : null
@@ -113,6 +116,8 @@ async function reuseOrCloseChecked(p: Payments, ctx: RunActionCtx, c: Checkout, 
     if (status === 'paid' || status === 'refund_needed') refusePaid('paid')
     if (status === 'processing' || status === 'verifying') refusePaid(status)
   }
+  // Refunded in full it no longer pays for the thing: a start of its own, which createForRef decides (and doesn't link to this one).
+  if (c.status === 'paid' && c.refundedCents >= (c.paidCents ?? c.amountCents)) return null
   refuse(c.status)
   // Another payment of the attempt came first (closing this one): the next press is told so, not given a payment to be owed back.
   const chain = await ctx.runQuery(p.component.checkouts.chainPaid, { id: c.id })
@@ -154,10 +159,10 @@ async function reuseOrCloseChecked(p: Payments, ctx: RunActionCtx, c: Checkout, 
   return null
 }
 
-const STILL_STARTING = 'This payment is still starting. Please try again in a moment.'
+export const STILL_STARTING = 'This payment is still starting. Please try again in a moment.'
 
 /** How long a checkout with nothing at the processor yet counts as being started by another press, rather than left behind by one that died. */
-const STARTING_MS = 60_000
+export const STARTING_MS = 60_000
 
 /** A reused checkout must have this long left, so the payer isn't handed one the sweep is about to close. */
 const REUSE_MARGIN_MS = 10 * 60_000
@@ -169,17 +174,19 @@ export async function attachStarted(p: Payments, ctx: RunActionCtx, checkoutId: 
 }
 
 /**
- * An on-page checkout another press made and is still starting (two presses at once): its
+ * A checkout for the app's page another press made and is still starting (two presses at once), or whose press died: its
  * PaymentIntent or order is asked for again under the same idempotency key, so the processor answers
  * with the same one (or refuses while the first request is under way, and the payer presses again).
  */
 async function resume(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<OnPagePayment> {
-  const a = { ...c, payer: c.payer, returnPath: '', cancelPath: '', ui: 'onPage' as const }
-  const made = await (
-    c.processor === 'stripe'
-      ? startStripe(p, c.id, a, c.returnUrl, c.cancelUrl, c.expiresAt, Date.now(), { stripeCustomerId: c.stripeCustomerId ?? undefined })
-      : schedulePaypalCustomer(p, ctx, c).then((paypalCustomerId) => startPaypal(p, ctx, c.id, a, c.returnUrl, c.cancelUrl, c.scheduleId ? { paypalCustomerId } : undefined))
-  ).catch((err: unknown) => {
+  const again = async () => {
+    if (c.kind === 'onSession') return await startRetry(p, ctx, c)
+    const save = savesMethod(c) ? { stripeCustomerId: c.stripeCustomerId ?? undefined, paypalCustomerId: await schedulePaypalCustomer(p, ctx, c) } : undefined
+    const args = { ...c, returnPath: '', cancelPath: '', ui: 'onPage' as const }
+    const asked = { checkoutId: c.id, args, returnUrl: c.returnUrl, cancelUrl: c.cancelUrl, expiresAt: c.expiresAt, now: Date.now(), save }
+    return c.processor === 'stripe' ? await startStripe(p, asked) : await startPaypal(p, ctx, asked)
+  }
+  const made = await again().catch((err: unknown) => {
     // Stripe refuses a key whose first request is still under way (409).
     if (err instanceof ProcessorError && err.status === 409) throw new ConvexError(STILL_STARTING)
     throw err
@@ -191,14 +198,14 @@ async function resume(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<OnPa
 
 /** The PayPal customer a schedule's owner has, so a schedule's order saves its method under it. */
 async function schedulePaypalCustomer(p: Payments, ctx: RunActionCtx, c: Checkout) {
-  const owner = c.scheduleId ? (await ctx.runQuery(p.component.schedules.get, { id: c.scheduleId }))?.owner : undefined
+  const owner = c.scheduleId && savesMethod(c) ? (await ctx.runQuery(p.component.schedules.get, { id: c.scheduleId }))?.owner : undefined
   return owner ? ((await ctx.runQuery(p.component.customers.paypalCustomer, { app: p.app, owner })) ?? undefined) : undefined
 }
 
-/** What the browser needs to pay an open on-page checkout again, or null when it can't be (canceled at Stripe; settled here if it was paid meanwhile). */
-async function reopen(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<OnPagePayment | null> {
+/** What the browser needs to pay an open checkout on the app's page (onPage, onSession) again, or null when it can't be (canceled at Stripe; settled here if it was paid meanwhile). */
+export async function reopen(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<OnPagePayment | null> {
   const id = c.processorCheckoutId
-  if (!id) return c.status === 'created' && c.kind === 'onPage' ? await resume(p, ctx, c) : null
+  if (!id) return c.status === 'created' ? await resume(p, ctx, c) : null
   if (c.processor === 'stripe') {
     const pi = await stripe.paymentIntent(p.stripeKeys(), id, { fetch: p.fetch })
     if (await settleIntent(p, ctx, c, pi)) return null
@@ -209,7 +216,7 @@ async function reopen(p: Payments, ctx: RunActionCtx, c: Checkout): Promise<OnPa
     await settlePaypalOrder(p, ctx, c.id, order)
     return null
   }
-  const saves = c.scheduleId ? { method: c.method } : null
+  const saves = savesMethod(c) ? { method: c.method } : null
   // An order with a declined capture takes no other card, though PayPal reads it back as CREATED.
   if (order && order.status !== 'VOIDED' && order.status !== 'COMPLETED' && !orderCapture(order)) return paypalPayment(p, id, c.returnUrl, saves)
   const fresh = await reorder(p, ctx, c)

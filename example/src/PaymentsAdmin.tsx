@@ -11,10 +11,11 @@ const itemLink = (ref: PaymentRef) => (ref.type === 'item' ? <a href={`/items/${
 
 /**
  * Asked before a refund of everything left on an item's payment; the answer is kept on the refund as
- * hostData.restock and reaches the app's on.refunded, to act on.
+ * hostData.restock and reaches the app's on.refunded, to act on. Only for a sale that was made: a refund_needed
+ * payment's never was, so the item isn't that buyer's to put back.
  */
 const restockQuestion = (checkout: CheckoutSummary, amountCents: number, leftCents: number): RefundQuestion | null =>
-  checkout.ref.type === 'item' && amountCents === leftCents
+  checkout.status === 'paid' && checkout.ref.type === 'item' && amountCents === leftCents
     ? {
         key: 'restock',
         label: `Put “${checkout.description}” back on sale?`,
@@ -32,7 +33,7 @@ const restockQuestion = (checkout: CheckoutSummary, amountCents: number, leftCen
 const confirmAgain = (action: 'approve' | 'send') => Promise.resolve(window.confirm(`Confirm you want to ${action} this refund.`))
 
 export function PaymentsAdmin() {
-  return <PaymentsAdminPage api={api.paymentsAdmin} refLink={itemLink} refundQuestion={restockQuestion} onStepUp={confirmAgain} />
+  return <PaymentsAdminPage api={api.paymentsAdmin} cancelVerifying={api.paymentsAdmin.cancelVerifying} refLink={itemLink} refundQuestion={restockQuestion} onStepUp={confirmAgain} />
 }
 
 /** The sidebar's badge: refunds to do plus open issues. */

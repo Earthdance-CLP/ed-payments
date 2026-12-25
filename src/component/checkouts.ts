@@ -8,7 +8,7 @@ import { mutation, query, type MutationCtx } from './_generated/server.js'
 import { callHost, callbackBase, checkoutView, findSavedMethod, loadCheckout, notifyHost, openIssue, resolveIssue, view } from './lib.js'
 import { dollars } from '../core/money.js'
 import { MICRODEPOSITS_DAYS } from '../core/stripe.js'
-import { abandonReason, callbacks, checkoutKind, checkoutStatus, declineKind, method, payer, processor, ref } from './schema.js'
+import { abandonReason, callbacks, checkoutKind, checkoutStatus, declineKind, method, payer, processor, ref, startLimit } from './schema.js'
 import { giveBackOne, limitsArg, takeAll } from './limits.js'
 import { noteScheduleCheckout, scheduleAbandoned, scheduleFailed, schedulePaid, scheduleProcessing } from './schedules.js'
 import { CAPTURE_CLAIM_MS, cancelledByBuyer, chainOf, closeChain, counts, lastInChain, openForRef, paidElsewhere, paidForRef, periodPaid } from './chain.js'
@@ -40,6 +40,8 @@ const createArgs = {
   schedulePeriod: v.optional(v.string()),
   bankVerification: v.optional(v.literal('microdeposits')),
   limits: v.optional(limitsArg),
+  /** The payer's own key among `limits`, kept so that closing the checkout hands its start back to it. */
+  startLimit: v.optional(startLimit),
   now: v.number(),
 }
 
@@ -142,7 +144,8 @@ export const createForRef = mutation({
     const open = await openForRef(ctx, a, same?._id)
     if (open) return { id: open, created: false }
     const made = await insertCheckout(ctx, a)
-    if (same) await ctx.db.patch(same._id, { replacedBy: made.id })
+    // One paid that no longer counts (refunded in full) isn't the same attempt: linked, its payment would send the new one back as a second.
+    if (same && same.status !== 'paid') await ctx.db.patch(same._id, { replacedBy: made.id })
     return made
   },
 })
@@ -167,7 +170,7 @@ export const attach = mutation({
 })
 
 /**
- * An on-page PayPal checkout whose order PayPal won't take again (too many tries, expired): the
+ * A PayPal checkout on the app's page (onPage, or onSession's retry) whose order PayPal won't take again (too many tries, expired): the
  * payment goes on under a new order. The old order is never captured (capturePaypal takes only the
  * checkout's own), and its decline was the old order's, so the new one may be captured by the
  * webhook or the sweep once the buyer approves it. Refused while a capture holds the checkout; a stale
@@ -179,7 +182,7 @@ export const reorder = mutation({
   handler: async (ctx, { id, processorCheckoutId, now }) => {
     const c = await loadCheckout(ctx, id)
     const live = c.captureClaimedAt !== undefined && now - c.captureClaimedAt < CAPTURE_CLAIM_MS
-    if (c.status !== 'pending' || c.kind !== 'onPage' || c.processor !== 'paypal' || live) return { outcome: 'already_handled' as const, status: c.status }
+    if (c.status !== 'pending' || (c.kind !== 'onPage' && c.kind !== 'onSession') || c.processor !== 'paypal' || live) return { outcome: 'already_handled' as const, status: c.status }
     if (c.processorCheckoutId) await ctx.db.insert('formerOrders', { checkoutId: c._id, orderId: c.processorCheckoutId })
     await ctx.db.patch(c._id, { processorCheckoutId, paypalDeclinedAt: undefined, captureClaimedAt: undefined })
     return { outcome: 'reordered' as const }
@@ -438,41 +441,49 @@ export const abandon = mutation({
   handler: async (ctx, { id, reason, now }) => {
     const c = await loadCheckout(ctx, id)
     if (c.status !== 'created' && c.status !== 'pending') return { outcome: 'already_handled' as const, status: c.status }
-    await ctx.db.patch(c._id, { status: 'abandoned', settledAt: now })
-    await scheduleAbandoned(ctx, c, now)
-    await notifyHost(ctx, c, 'onAbandoned', { reason }, now)
+    const patch = { status: 'abandoned' as const, settledAt: now }
+    await ctx.db.patch(c._id, patch)
+    await scheduleAbandoned(ctx, { ...c, ...patch }, now)
+    await notifyHost(ctx, { ...c, ...patch }, 'onAbandoned', { reason }, now)
     return { outcome: 'abandoned' as const }
   },
 })
 
 /**
  * The buyer closed a checkout they started (Edit on the app's page): abandoned now rather than when it
- * expires, and the start it took from their own rate limit (`giveBack`, the per-payer key) handed
+ * expires, and the start it took from their own rate limit (the checkout's startLimit) handed
  * back, so editing and continuing again isn't refused as too many tries. Only a waiting checkout is
  * closed, and only once, so cancelling can't refill the limit; the overall limit keeps its count.
  * Money that arrives anyway is owed back (settlePaid). being_paid: a PayPal capture is under way, so
  * it isn't closed. check_processor: a capture claimed it and never finished; ask PayPal whether it
- * was taken, then call again with `checked`.
+ * was taken, then call again with `checked`. One waiting on micro-deposits is closed only with `verifying`, which the
+ * client passes once its payment is canceled at Stripe.
  */
 export const cancel = mutation({
   args: {
     id: v.string(),
-    giveBack: v.optional(v.object({ key: v.string(), windowMs: v.number() })),
+    /** Only for a checkout made before its own key was kept (startLimit). */
+    giveBack: v.optional(startLimit),
     checked: v.optional(v.boolean()),
     /** Closed by another press (replaces): a starting schedule of it ends without telling the app. */
     replaced: v.optional(v.boolean()),
+    verifying: v.optional(v.boolean()),
+    /** The admin who closed it, for people reading the row. */
+    by: v.optional(v.string()),
     now: v.number(),
   },
   returns: v.union(v.object({ outcome: v.literal('abandoned') }), v.object({ outcome: v.literal('being_paid') }), v.object({ outcome: v.literal('check_processor') }), already),
-  handler: async (ctx, { id, giveBack, checked, replaced, now }) => {
+  handler: async (ctx, { id, giveBack, checked, replaced, verifying, by, now }) => {
     const c = await loadCheckout(ctx, id)
-    if (c.status !== 'created' && c.status !== 'pending') return { outcome: 'already_handled' as const, status: c.status }
+    if (c.status !== 'created' && c.status !== 'pending' && !(verifying && c.status === 'verifying')) return { outcome: 'already_handled' as const, status: c.status }
     if (c.captureClaimedAt !== undefined && now - c.captureClaimedAt < CAPTURE_CLAIM_MS) return { outcome: 'being_paid' as const }
     if (c.captureClaimedAt !== undefined && !checked) return { outcome: 'check_processor' as const }
-    await ctx.db.patch(c._id, { status: 'abandoned', settledAt: now, cancelledByBuyerAt: now, ...(replaced ? { closedBy: 'press' as const } : {}) })
-    if (giveBack && c.createdAt > now - giveBack.windowMs) await giveBackOne(ctx, giveBack.key, now, giveBack.windowMs)
-    await scheduleAbandoned(ctx, c, now, { quiet: replaced })
-    await notifyHost(ctx, c, 'onAbandoned', { reason: replaced ? 'replaced' : 'cancelled' }, now)
+    const patch = { status: 'abandoned' as const, settledAt: now, cancelledByBuyerAt: now, ...(replaced ? { closedBy: 'press' as const } : {}), ...(by ? { lastError: `Cancelled by ${by}.` } : {}) }
+    await ctx.db.patch(c._id, patch)
+    const counted = c.startLimit ?? giveBack
+    if (counted && c.createdAt > now - counted.windowMs) await giveBackOne(ctx, counted.key, now, counted.windowMs)
+    await scheduleAbandoned(ctx, { ...c, ...patch }, now, { quiet: replaced })
+    await notifyHost(ctx, { ...c, ...patch }, 'onAbandoned', { reason: replaced ? 'replaced' : 'cancelled' }, now)
     return { outcome: 'abandoned' as const }
   },
 })

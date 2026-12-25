@@ -30,8 +30,8 @@ export interface StripeElementsOptions {
 // The parts of Stripe.js used here (https://docs.stripe.com/js).
 export interface StripeError {
   message?: string
-  /** card_error and validation_error are the payer's to fix; anything else (api_connection_error, invalid_request_error…) may have reached Stripe. */
   type?: string
+  code?: string
   /** The PaymentIntent a confirm was refused for, when Stripe names it. */
   payment_intent?: { id?: string; status?: string }
 }

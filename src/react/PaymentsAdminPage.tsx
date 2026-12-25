@@ -7,7 +7,7 @@ import { ConvexError } from 'convex/values'
 import { type ReactNode, useId, useState } from 'react'
 import { centsToDecimal, dollars } from '../core/money.js'
 import { parseRefundAmount, refundableCents } from './refundAmount.js'
-import type { CheckoutSummary, OpenRefund, PaymentIssue, PaymentRef, PaymentsAdminApi, PaymentsAuth } from './types.js'
+import type { CancelVerifyingRef, CheckoutSummary, OpenRefund, PaymentIssue, PaymentRef, PaymentsAdminApi, PaymentsAuth } from './types.js'
 import { Button, cn, ConfirmButton, ErrorNote, Field, Hint, Input, Note, Rows, Section } from './ui.js'
 import { useSaver } from './useSaver.js'
 
@@ -23,7 +23,8 @@ export interface PaymentsAdminPageProps {
   /**
    * A question to ask before refunding `amountCents` of a payment with `leftCents` left (e.g. only when
    * it refunds everything left), or null to ask nothing. The refund waits for an answer, and the answer
-   * is kept on it as hostData[key]: in the ledger, and in on.refunded.
+   * is kept on it as hostData[key]: in the ledger, and in on.refunded. Also called for a payment whose
+   * sale the app refused (status refund_needed): nothing was sold, so there is nothing to undo.
    */
   refundQuestion?: (checkout: CheckoutSummary, amountCents: number, leftCents: number) => RefundQuestion | null
   /**
@@ -31,6 +32,12 @@ export interface PaymentsAdminPageProps {
    * resolve true once done and the action is tried once more, false to leave it.
    */
   onStepUp?: (action: 'approve' | 'send') => Promise<boolean>
+  /**
+   * The app's `cancelVerifying` (from payments.adminApi()), e.g. `api.paymentsAdmin.cancelVerifying`: admins can then cancel
+   * a payment waiting on small deposits. Left out: no such button. Given by itself, as `api` can't tell what the app
+   * exports (Convex's generated api answers any name).
+   */
+  cancelVerifying?: CancelVerifyingRef
   /** The tab shown, for an app that keeps it in its URL; the page keeps its own when left out. Default 'todo'. */
   tab?: PaymentsTab
   /** Called when the admin picks a tab. */
@@ -59,6 +66,7 @@ interface Shared {
   admin: boolean
   refLink?: PaymentsAdminPageProps['refLink']
   refundQuestion?: PaymentsAdminPageProps['refundQuestion']
+  cancelVerifying?: CancelVerifyingRef
   /** Runs an approve or send, asking the app's second step and trying once more when the server wants it. */
   stepped: <R>(action: 'approve' | 'send', fn: () => Promise<R>) => Promise<R>
 }
@@ -84,6 +92,7 @@ function Page({
   skipApproval,
   refLink,
   refundQuestion,
+  cancelVerifying,
   onStepUp,
   pageSize = 20,
   ...p
@@ -102,7 +111,7 @@ function Page({
       return await fn()
     }
   }
-  const shared: Shared = { api, args, skipApproval, admin, refLink, refundQuestion, stepped }
+  const shared: Shared = { api, args, skipApproval, admin, refLink, refundQuestion, cancelVerifying, stepped }
   const refunds = useQuery(api.openRefunds, args)
   const todo = useQuery(api.openCount, args)
   const panelId = useId()
@@ -116,7 +125,10 @@ function Page({
             <Issues shared={shared} pageSize={pageSize} />
           </>
         ) : tab === 'paid' ? (
-          <Paid shared={shared} refunds={refunds} pageSize={pageSize} />
+          <>
+            <Owed shared={shared} refunds={refunds} pageSize={pageSize} />
+            <Paid shared={shared} refunds={refunds} pageSize={pageSize} />
+          </>
         ) : (
           <Ended key={tab} shared={shared} status={tab} pageSize={pageSize} />
         )}
@@ -275,6 +287,7 @@ function CloseRefund(a: { closing: 'manual' | 'dismiss'; processor: string; busy
   return (
     <div className="flex flex-wrap items-end gap-2">
       {a.closing === 'manual' && <Hint className="basis-full">Only when it was already refunded outside this page, e.g. in {a.processor}’s dashboard. Nothing is sent.</Hint>}
+      {a.closing === 'dismiss' && <Hint className="basis-full">The payment stays in the Paid tab, where a refund can be asked for again.</Hint>}
       <Field label={a.closing === 'manual' ? 'How it was refunded (optional)' : 'Why not (optional)'} htmlFor={noteId} className="min-w-64 flex-1">
         <Input id={noteId} value={note} onChange={(e) => setNote(e.target.value)} disabled={a.busy} />
       </Field>
@@ -344,6 +357,38 @@ function RefundRow({ shared, refund }: { shared: Shared; refund: OpenRefund }) {
 
 // ── Paid ──────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Money that arrived for a sale the app refused (refund_needed) and wasn't all sent back: once someone chose "Don't
+ * refund", this is the only place that shows it is still held. Not there while there is none. The server lists
+ * the ones refunded in full too, so a page may hold only those and still have more to load.
+ */
+function Owed({ shared, refunds, pageSize }: { shared: Shared; refunds: OpenRefund[] | undefined; pageSize: number }) {
+  const { results, status, loadMore } = usePaginatedQuery(shared.api.byStatus, { ...shared.args, status: 'refund_needed' }, { initialNumItems: pageSize })
+  const owed = results.filter((c) => !refundedInFull(c))
+  if (owed.length === 0 && status !== 'CanLoadMore' && status !== 'LoadingMore') return null
+  return (
+    <Section
+      title="Paid, but the sale couldn’t be made"
+      hint="Money owed back: it arrived for something the app couldn’t sell. Newest first. What is left and not in Refunds to do is still held; ask for its refund here."
+    >
+      {owed.length === 0 ? (
+        <Hint>The newest ones were refunded in full.</Hint>
+      ) : (
+        <Rows>
+          {owed.map((c) => (
+            <CheckoutRow key={c.id} shared={shared} checkout={c} refunds={refunds} />
+          ))}
+        </Rows>
+      )}
+      {status === 'CanLoadMore' && (
+        <Button className="self-start" onClick={() => loadMore(pageSize)}>
+          Show more
+        </Button>
+      )}
+    </Section>
+  )
+}
+
 function Paid({ shared, refunds, pageSize }: { shared: Shared; refunds: OpenRefund[] | undefined; pageSize: number }) {
   const { results, status, loadMore } = usePaginatedQuery(shared.api.byStatus, { ...shared.args, status: 'paid' }, { initialNumItems: pageSize })
   return (
@@ -368,14 +413,16 @@ function Paid({ shared, refunds, pageSize }: { shared: Shared; refunds: OpenRefu
   )
 }
 
+const refundedInFull = (c: CheckoutSummary) => c.refundedCents > 0 && c.refundedCents >= (c.paidCents ?? 0)
+
 /** What was paid, refunded and is left to refund. */
 function PaidColumn({ checkout, refunds, left, allHeld }: { checkout: CheckoutSummary; refunds: OpenRefund[] | undefined; left: number; allHeld: boolean }) {
-  const refundedInFull = checkout.refundedCents > 0 && checkout.refundedCents >= (checkout.paidCents ?? 0)
+  const allReturned = refundedInFull(checkout)
   return (
     <div className="w-36">
       <span className="block">{dollars(checkout.paidCents ?? 0)} paid</span>
-      {refundedInFull ? <Muted>refunded in full</Muted> : checkout.refundedCents > 0 && <Muted>{dollars(checkout.refundedCents)} refunded</Muted>}
-      {refunds && !refundedInFull && <Muted>{allHeld ? 'the rest is in Refunds to do' : `${dollars(left)} left`}</Muted>}
+      {allReturned ? <Muted>refunded in full</Muted> : checkout.refundedCents > 0 && <Muted>{dollars(checkout.refundedCents)} refunded</Muted>}
+      {refunds && !allReturned && <Muted>{allHeld ? 'the rest is in Refunds to do' : `${dollars(left)} left`}</Muted>}
     </div>
   )
 }
@@ -498,6 +545,7 @@ function CheckoutRow({ shared, checkout, refunds }: { shared: Shared; checkout: 
           </>
         )}
       </div>
+      {checkout.status === 'refund_needed' && checkout.lastError && <Muted>{checkout.lastError}</Muted>}
       {question && answered === null && <Hint id={questionHintId}>Answer the question above to refund.</Hint>}
       {/* Only once something is typed: an untouched row with nothing left says so in its "left" column. Not an
           alert, which a screen reader would read out on every keystroke; the input points at it instead. */}
@@ -523,11 +571,46 @@ const ENDED: Record<Exclude<PaymentsTab, 'todo' | 'paid'>, { title: string; hint
   abandoned: { title: 'Abandoned', hint: 'Checkouts the payer left, that expired, or that a later try replaced, newest first. No money moved.', none: 'No abandoned checkouts.' },
 }
 
+/** What came of cancelling a payment that waited on small deposits, by the status the server answered. */
+const CANCELLED: Record<string, string> = {
+  abandoned: 'cancelled. Nothing was taken, and the payer can pay another way.',
+  processing: 'not cancelled. The payer had confirmed the deposits, so the payment is on its way.',
+  paid: 'not cancelled. The payment had gone through.',
+  refund_needed: 'not cancelled. The payment had gone through, but the sale couldn’t be made; see Refunds to do.',
+}
+
+/** Gives up a payment waiting on small deposits. `onDone` gets what came of it, as the payment then leaves this list. */
+function CancelVerifying({ shared, checkout, cancelRef, onDone }: { shared: Shared; checkout: CheckoutSummary; cancelRef: CancelVerifyingRef; onDone: (said: string | null) => void }) {
+  const cancel = useAction(cancelRef)
+  const { error, run, busy } = useSaver()
+  return (
+    <div className="flex basis-full flex-wrap items-center gap-2">
+      <ConfirmButton
+        disabled={busy}
+        confirmLabel="Stop waiting and cancel it?"
+        onConfirm={() =>
+          run(async () => {
+            onDone(null)
+            const { status } = await cancel({ ...shared.args, checkoutId: checkout.id })
+            onDone(`${checkout.description}: ${CANCELLED[status] ?? `not cancelled. It is now ${status}.`}`)
+          })
+        }
+      >
+        Cancel this payment
+      </ConfirmButton>
+      <Muted>No money has been taken. Once cancelled, the payer can pay another way.</Muted>
+      <ErrorNote error={error} className="basis-full" />
+    </div>
+  )
+}
+
 function Ended({ shared, status, pageSize }: { shared: Shared; status: keyof typeof ENDED; pageSize: number }) {
   const { results, status: loading, loadMore } = usePaginatedQuery(shared.api.byStatus, { ...shared.args, status }, { initialNumItems: pageSize })
   const words = ENDED[status]
+  const [cancelled, setCancelled] = useState<string | null>(null)
   return (
     <Section title={words.title} hint={words.hint}>
+      {cancelled && <Note>{cancelled}</Note>}
       {loading === 'LoadingFirstPage' ? (
         <Hint>Loading…</Hint>
       ) : results.length === 0 ? (
@@ -542,6 +625,14 @@ function Ended({ shared, status, pageSize }: { shared: Shared; status: keyof typ
                 {c.settledAt !== null && <Muted>{when(c.settledAt)}</Muted>}
               </div>
               {status === 'verifying' && c.verification && <Muted className="min-w-48 flex-1">Confirm by {when(c.verification.deadline)}</Muted>}
+              {status === 'verifying' &&
+                shared.admin &&
+                shared.cancelVerifying &&
+                (c.kind === 'hosted' ? (
+                  <Muted className="basis-full">Started on Stripe’s page, so it can’t be cancelled here; it ends by itself at the deadline.</Muted>
+                ) : (
+                  <CancelVerifying shared={shared} checkout={c} cancelRef={shared.cancelVerifying} onDone={setCancelled} />
+                ))}
               {status === 'failed' && (
                 <div className="min-w-48 flex-1">
                   <span className="block">{c.lastError ?? 'No reason given.'}</span>
@@ -599,13 +690,14 @@ function IssueRow({ shared, issue }: { shared: Shared; issue: PaymentIssue }) {
   const [outcome, setOutcome] = useState<string | null>(null)
   const [searchIncomplete, setSearchIncomplete] = useState(false)
   const checkoutId = issue.kind === 'charge_unknown' ? issue.checkoutId : null
+  const processor = processorName(issue.processor)
   const giveUp = (id: string, force: boolean) =>
     run(async () => {
       setOutcome(null)
       try {
         const r = await giveUpCharge({ ...args, checkoutId: id, ...(force ? { force } : {}) })
         setSearchIncomplete(false)
-        setOutcome(r.status === 'failed' ? 'Given up: the charge is failed and the app was told.' : `Stripe had this charge as ${r.status}; recorded that instead.`)
+        setOutcome(r.status === 'failed' ? 'Given up: the charge is failed and the app was told.' : `${processor} had this charge as ${r.status}; recorded that instead.`)
       } catch (err) {
         setSearchIncomplete(hasCode(err, 'search_incomplete'))
         throw err
@@ -654,7 +746,7 @@ function IssueRow({ shared, issue }: { shared: Shared; issue: PaymentIssue }) {
           </Button>
         </div>
       )}
-      {checkoutId && admin && <Hint>Both are safe if the first try went through: Stripe is asked first, and a charge it has as paid is recorded as paid.</Hint>}
+      {checkoutId && admin && <Hint>Both are safe if the first try went through: {processor} is asked first, and a charge it has as paid is recorded as paid.</Hint>}
       {outcome && <Note>{outcome}</Note>}
       <ErrorNote error={error} />
     </li>

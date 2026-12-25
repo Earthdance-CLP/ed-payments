@@ -511,11 +511,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         {
+          by?: string;
           checked?: boolean;
           giveBack?: { key: string; windowMs: number };
           id: string;
           now: number;
           replaced?: boolean;
+          verifying?: boolean;
         },
         | { outcome: "abandoned" }
         | { outcome: "being_paid" }
@@ -600,6 +602,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           returnUrl: string;
           scheduleId?: string;
           schedulePeriod?: string;
+          startLimit?: { key: string; windowMs: number };
           stripeCustomerId?: string;
         },
         string,
@@ -646,6 +649,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           returnUrl: string;
           scheduleId?: string;
           schedulePeriod?: string;
+          startLimit?: { key: string; windowMs: number };
           stripeCustomerId?: string;
         },
         { created: boolean; id: string },
@@ -765,6 +769,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           returnUrl: string;
           scheduleId?: string;
           schedulePeriod?: string;
+          startLimit?: { key: string; windowMs: number };
           stripeCustomerId?: string;
         },
         | { created: boolean; id: string }
@@ -1818,6 +1823,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         {
           done: boolean;
           error?: string;
+          key?: string;
           now: number;
           ok: boolean;
           processorRefundId?: string;
@@ -1924,6 +1930,13 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         "mutation",
         "internal",
         { by?: string; note?: string; now: number; refundId: string },
+        null,
+        Name
+      >;
+      noteChecked: FunctionReference<
+        "mutation",
+        "internal",
+        { now: number; refundId: string },
         null,
         Name
       >;

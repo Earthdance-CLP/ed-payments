@@ -23,14 +23,16 @@ export const cleanup = mutation({
     let more = false
     let timelineLeft = timelineBatch
     for (const status of ['abandoned', 'failed'] as const) {
-      // expiresAt is never later than a checkout's end, so "expired before the cutoff" is old enough.
+      // By when it ended (settledAt, set by everything that fails or abandons a checkout), not expiresAt: one that waited
+      // on micro-deposits can fail days after it would have expired.
       const old = await ctx.db
         .query('checkouts')
-        .withIndex('by_status_parked_expiresAt', (q) =>
+        .withIndex('by_status_parked_settledAt', (q) =>
           q
             .eq('status', status)
             .eq('parkedAt', undefined)
-            .lt('expiresAt', now - retentionDays * DAY),
+            .gt('settledAt', 0)
+            .lt('settledAt', now - retentionDays * DAY),
         )
         .take(batch)
       for (const c of old) {

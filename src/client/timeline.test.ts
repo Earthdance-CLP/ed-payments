@@ -116,6 +116,40 @@ describe('Stripe', () => {
     expectNoPayload(lines)
   })
 
+  test('a refund made and updated with the same news (refund.created, then refund.updated) is shown once, so its amounts can be added up', async () => {
+    const { post, status, timeline, stripeCheckout } = setup()
+    const { checkoutId, sessionId } = await stripeCheckout()
+    await post('/stripe/webhook', await stripe.pay(sessionId))
+    const pi = (await status(checkoutId)).paymentRef!
+    const first = await stripe.refundInDashboard(pi, 700)
+    await post('/stripe/webhook', first.created)
+    vi.setSystemTime(Date.now() + 60_000)
+    await post('/stripe/webhook', await stripe.refundBecomes(first.refund.id, 'succeeded'))
+    const second = await stripe.refundInDashboard(pi, 700)
+    await post('/stripe/webhook', second.created)
+    vi.setSystemTime(Date.now() + 60_000)
+    await post('/stripe/webhook', await stripe.refundBecomes(first.refund.id, 'failed'))
+    expect((await timeline())[0].entries.slice(1).map((e) => [e.type, e.kind, e.refundId])).toEqual([
+      ['refund.created', 'refunded', first.refund.id],
+      ['refund.created', 'refunded', second.refund.id],
+      ['refund.failed', 'refund_failed', first.refund.id],
+    ])
+  })
+
+  test('a payment waiting on its payer says for what: two small deposits, or 3-D Secure; a hosted one too', async () => {
+    const { t, post, status, timeline } = setup()
+    const bank = await t.action(api.shop.buyOnPage, { processor: 'stripe', method: 'ach', bankVerification: 'microdeposits' })
+    await post('/stripe/webhook', await stripe.confirm((await status(bank.checkoutId)).processorCheckoutId!, 'microdeposits'))
+    expect((await timeline())[0].entries).toMatchObject([{ type: 'payment_intent.requires_action', kind: 'pending', pendingReason: 'verify_with_microdeposits' }])
+    const hosted = await t.action(api.shop.buy, { processor: 'stripe', method: 'card', refId: 'o3ds' })
+    const secure = { id: 'pi_3ds', amount: 2500, metadata: { app: 'test', checkoutId: hosted.checkoutId }, next_action: { type: 'use_stripe_sdk', use_stripe_sdk: { directory_server: 'secret' } } }
+    await post('/stripe/webhook', await stripe.event('payment_intent.requires_action', secure))
+    const lines = await timeline({ type: 'offering', id: 'o3ds' })
+    expect(lines[0].entries).toMatchObject([{ type: 'payment_intent.requires_action', kind: 'pending', pendingReason: 'use_stripe_sdk' }])
+    expectNoPayload(lines)
+    expect(JSON.stringify(lines)).not.toContain('secret')
+  })
+
   test('disputed: opened and closed, with the dispute’s id, status, reason and outcome', async () => {
     const { post, status, timeline, stripeCheckout } = setup()
     const { checkoutId, sessionId } = await stripeCheckout()

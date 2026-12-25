@@ -1,5 +1,13 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 
+/** `value` as it was when `hold` began, until it ends; then as it is now. */
+export function useHeld<T>(value: T, hold: boolean): T {
+  const [held, setHeld] = useState<{ value: T } | null>(null)
+  if (hold && !held) setHeld({ value })
+  if (!hold && held) setHeld(null)
+  return hold && held ? held.value : value
+}
+
 /**
  * A ref that always holds the latest value, for callbacks handed to a processor's SDK once (buttons
  * rendered once per order, fields once per style), so they never call a stale prop. Written in a layout effect, before
@@ -22,20 +30,24 @@ export function navigateTo(navigate: ((url: string) => void) | undefined, url: s
 /**
  * Runs one submit at a time. The check is on a ref, not on `busy`: two clicks in the same tick both
  * see the old state, and a second submit could pay or save twice (useSaver does the same).
+ * `inFlight` is the one under way, which a form taken off the page still has to wait for (useReportPress).
  */
 export function useOneAtATime() {
   const running = useRef(false)
+  const inFlight = useRef<Promise<void> | null>(null)
   const [busy, setBusy] = useState(false)
   const run = useCallback(async (fn: () => Promise<void>) => {
     if (running.current) return
     running.current = true
     setBusy(true)
     try {
-      await fn()
+      inFlight.current = fn()
+      await inFlight.current
     } finally {
+      inFlight.current = null
       running.current = false
       setBusy(false)
     }
   }, [])
-  return { busy, run }
+  return { busy, run, inFlight }
 }

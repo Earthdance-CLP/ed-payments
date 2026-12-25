@@ -689,3 +689,99 @@ test('picker: link false hides Link on Stripe’s form, and the payer’s phone 
   expect(made[1].element).toMatchObject({ wallets: { link: 'never' }, fields: { billingDetails: { name: 'never', email: 'never' } } })
   expect(made[1].options).toEqual(made[0].options)
 })
+
+test('picker: a retry whose PayPal card was declined (reordered) asks the app again at the next press, and pays the new order', async () => {
+  let n = 0
+  const retryStart = vi.fn(async (): Promise<RetryStarted> => {
+    const orderId = `ORDER${++n}`
+    return { checkoutId: 'co_3', embedded: { processor: 'paypal', orderId, clientId: 'client-1', returnUrl: `https://app.example.org/thanks?token=${orderId}` } }
+  })
+  capture.mockResolvedValueOnce({ status: 'pending', declined: true, reordered: true }).mockResolvedValueOnce({ status: 'paid' })
+  const navigate = vi.fn()
+  const restart = vi.fn(() => Promise.resolve())
+  render(<OnPagePayment paypalClientId="client-1" completeReturn={completeReturn} navigate={navigate} tabs={[TABS[2]]} retry={{ amountCents: 12_000, start: retryStart, onPaid: vi.fn() }} />)
+  await finish(paypalSdkUrl('client-1'))
+  await waitFor(() => expect(buttons).toHaveLength(1))
+  await act(async () => buttons[0].onApprove({ orderID: await buttons[0].createOrder() }, { restart }))
+  expect(screen.getByRole('alert').textContent).toBe(PAYPAL_DECLINED_NOTE)
+  expect(restart).not.toHaveBeenCalled()
+  expect(navigate).not.toHaveBeenCalled()
+  await act(async () => buttons[0].onApprove({ orderID: await buttons[0].createOrder() }, { restart }))
+  expect(capture.mock.calls.map(([a]) => a)).toEqual([
+    { processor: 'paypal', token: 'ORDER1' },
+    { processor: 'paypal', token: 'ORDER2' },
+  ])
+  expect(navigate).toHaveBeenCalledWith('https://app.example.org/thanks?token=ORDER2')
+})
+
+test('picker: an amount that changes during a press, past the price line, neither takes the form away nor moves the card to the other processor until it ends', async () => {
+  let confirmed: (r: { error?: StripeError }) => void = () => {}
+  confirmPayment.mockImplementation(() => new Promise((resolve) => (confirmed = resolve)))
+  const start = vi.fn(() => Promise.resolve(stripeStarted(1)))
+  const busy: boolean[] = []
+  const onBusy = (b: boolean) => void busy.push(b)
+  const { rerender } = render(<OnPagePayment {...props(start)} amountCents={1_000} tabs={TABS} onBusy={onBusy} />)
+  await finish(STRIPE_JS)
+  await press(await enabled('Give $25'))
+  rerender(<OnPagePayment {...props(start)} amountCents={5_000} tabs={TABS} method="paypal" onBusy={onBusy} />)
+  await act(async () => {})
+  expect(made[0].destroyed).toBe(false)
+  expect(made[0].updates).toEqual([])
+  expect(busy.at(-1)).toBe(true)
+  rerender(<OnPagePayment {...props(start)} amountCents={5_000} tabs={TABS} onBusy={onBusy} />)
+  await act(async () => confirmed({ error: { type: 'card_error', message: 'Your card was declined.' } }))
+  expect(busy.at(-1)).toBe(false)
+  await finish(paypalCardPaySdkUrl('client-1'))
+  await waitFor(() => expect(cardFields).toHaveLength(1))
+  expect(made[0].destroyed).toBe(true)
+})
+
+test('picker: taken away while PayPal’s window is open, it says the press is over; while a capture is under way, only once that has answered', async () => {
+  const start = vi.fn(() => Promise.resolve(paypalStarted(1)))
+  const busy: boolean[] = []
+  const show = async (load: () => Promise<void> = () => Promise.resolve()) => {
+    buttons = []
+    const shown = render(<OnPagePayment {...props(start)} amountCents={2_500} tabs={TABS} method="paypal" navigate={vi.fn()} onBusy={(b) => busy.push(b)} />)
+    await load()
+    await waitFor(() => expect(buttons).toHaveLength(1))
+    return shown
+  }
+  const first = await show(() => finish(paypalSdkUrl('client-1')))
+  await act(async () => void (await buttons[0].createOrder()))
+  expect(busy.at(-1)).toBe(true)
+  first.unmount()
+  await act(async () => {})
+  expect(busy.at(-1)).toBe(false)
+
+  let answer: (r: { status: string }) => void = () => {}
+  capture.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)))
+  const second = await show()
+  const orderId = await act(async () => await buttons[0].createOrder())
+  act(() => void buttons[0].onApprove({ orderID: orderId }, {}))
+  second.unmount()
+  await act(async () => {})
+  expect(busy.at(-1)).toBe(true)
+  await act(async () => answer({ status: 'paid' }))
+  expect(busy.at(-1)).toBe(false)
+})
+
+test('picker: a retry’s lost connection goes to the page that shows the outcome, not to a decline', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+  confirmPayment.mockResolvedValueOnce({ error: { type: 'api_connection_error', message: 'Network error' } })
+  const navigate = vi.fn()
+  const onPaid = vi.fn()
+  render(
+    <OnPagePayment
+      stripePublishableKey="pk_test_1"
+      completeReturn={completeReturn}
+      navigate={navigate}
+      tabs={[TABS[0]]}
+      retry={{ amountCents: 12_000, start: () => Promise.resolve({ checkoutId: 'co_2', clientSecret: 'pi_2_secret_x' }), onPaid, returnUrl: 'https://app.example.org/bids/b1' }}
+    />,
+  )
+  await finish(STRIPE_JS)
+  await press(await enabled('Give $25'))
+  expect(navigate).toHaveBeenCalledWith('https://app.example.org/bids/b1?payment_intent=pi_2')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(onPaid).not.toHaveBeenCalled()
+})

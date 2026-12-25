@@ -4,7 +4,7 @@
 // and both end on the app's return page, as a redirect would. The processors' scripts are loaded from
 // their own sites, as both require. If a script doesn't load (an ad blocker, a bad connection), the
 // buyer is offered `onFallback`: the app starts the same payment as a redirect.
-import { useEffect, useRef, useState } from 'react'
+import { type RefObject, useEffect, useRef, useState } from 'react'
 import type { EmbeddedPayment } from '../client/index.js'
 import type { Processor } from '../core/types.js'
 import { useLatest } from './hooks.js'
@@ -129,6 +129,29 @@ export function useReportBusy(busy: boolean, onBusy: ((busy: boolean) => void) |
   useEffect(() => {
     latest.current?.(busy)
   }, [busy, latest])
+}
+
+/**
+ * useReportBusy for the form that has the press. A form taken off the page during a press reports false itself, as its
+ * state no longer can: at once when nothing is in flight (PayPal's window closed with its button), else when `inFlight`
+ * (the payment being confirmed or captured) has settled, so the app never hears that a payment under way is over.
+ */
+export function useReportPress(busy: boolean, onBusy: ((busy: boolean) => void) | undefined, inFlight: RefObject<Promise<unknown> | null>) {
+  useReportBusy(busy, onBusy)
+  const latest = useLatest(onBusy)
+  const told = useRef(false)
+  useEffect(() => {
+    told.current = busy
+  }, [busy])
+  useEffect(
+    () => () => {
+      if (!told.current) return
+      const over = () => latest.current?.(false)
+      if (inFlight.current) void inFlight.current.then(over, over)
+      else over()
+    },
+    [latest, inFlight],
+  )
 }
 
 /** Marks the load slow after SLOW_MS unless it settled first, or while `waiting` (nothing is being loaded yet). */

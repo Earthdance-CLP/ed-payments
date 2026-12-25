@@ -180,7 +180,7 @@ export interface PaymentCallbacks<T> {
   verifying?: Internal<Verifying<T>>
   /**
    * Optional: the library gave up on a checkout nobody paid (reason expired, cancelled or replaced); never for one
-   * verifying or processing, nor one closed because another payment of the thing came first. The reason is information
+   * processing, for one verifying only when its payer or an admin gave it up (cancelled), nor for one closed because another payment of the thing came first. The reason is information
    * only: act whenever the checkout is the latest your records hold for the thing (a replacing start can fail, leaving it
    * the latest).
    */
@@ -606,13 +606,20 @@ export class Payments<C extends GenericValidator = GenericValidator> {
    * Stripe session is expired at Stripe, a PayPal order is left to lapse (none of its money moves
    * until the library captures, which it won't for an abandoned checkout), and the checkout is
    * abandoned now instead of when it expires. The start it counted against the buyer's own rate limit
-   * is given back (pass the `limitKey` start was given, if any). If it was paid meanwhile, it is
-   * settled as paid instead. Returns how it stands; null: not this app's checkout.
+   * is given back to the key it was counted against (`limitKey` is only for a checkout started before the
+   * library kept that key on it). If it was paid meanwhile, it is settled as paid instead. Returns how it stands; null: not this app's checkout.
+   *
+   * A payment waiting on micro-deposits is left waiting and answered `verifying`, so an Edit button or a page that closes its
+   * checkout can't drop it unasked. With `verifying: true` (the payer asked to give it up and pay another way) it is
+   * canceled at Stripe, then closed: `abandoned`, on.abandoned told `cancelled`, and the thing can be started again by any
+   * method. If its money has started to move it is settled as that (`processing`, `paid`). Refuses (a ConvexError, nothing
+   * changed) when Stripe can't be reached, or, with code 'not_cancelable', won't cancel it: always so for one made on Stripe's
+   * page or embedded (a Checkout Session), which waits until the payer confirms it or Stripe gives up on the deposits.
    *
    * Only for a checkout id the buyer was given by start (the id is the buyer's secret; anyone holding
    * it can close the unpaid checkout, nothing more). publicApi().cancelCheckout wraps this.
    */
-  async cancel(ctx: RunActionCtx, checkoutId: string, o: { limitKey?: string } = {}): Promise<{ status: CheckoutStatus } | null> {
+  async cancel(ctx: RunActionCtx, checkoutId: string, o: { limitKey?: string; verifying?: boolean } = {}): Promise<{ status: CheckoutStatus } | null> {
     return await hosted.cancel(this, ctx, checkoutId, o)
   }
 

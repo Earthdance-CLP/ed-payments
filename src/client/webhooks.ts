@@ -18,12 +18,12 @@ import {
 } from '../core/paypal.js'
 import type { StripeCharge, StripeDispute, StripeEvent, StripeRefund, StripeSession } from '../core/stripe.js'
 import { STRIPE_API_VERSION, STRIPE_EVENTS, parseStripeEvent, paymentIntentId, stripe, verifyStripeSignature, type StripePaymentIntent } from '../core/stripe.js'
-import { ProcessorError, parseTag } from '../core/types.js'
+import { parseTag } from '../core/types.js'
 import { REVERSED_REASON, paypalTimeline, stripeTimeline, type TimelineNote } from '../core/timeline.js'
 import type { Payments, RunActionCtx } from './index.js'
 import { onIntentEvent } from './saved.js'
 import { capturePaypal, settlePaypalOrder, settleStripeSession } from './hostedSettle.js'
-import { serverErrorText, paypalRefundState, stripeRefundState } from './util.js'
+import { serverErrorText, paypalRefundState, refusesRequest, stripeRefundState } from './util.js'
 
 /** What the app does with Stripe events the library doesn't know, or for objects that aren't this app's. */
 export type UnhandledStripeEvent = (ctx: RunActionCtx, event: StripeEvent) => Promise<void>
@@ -56,9 +56,6 @@ async function refuse(p: Payments, ctx: RunActionCtx, processor: 'stripe' | 'pay
   }
   return text(400, answer)
 }
-
-/** A 4xx that says the request is wrong, not that the token, PayPal's load or the network is. */
-const refusesRequest = (err: unknown): err is ProcessorError => err instanceof ProcessorError && err.status >= 400 && err.status < 500 && ![401, 403, 408, 429].includes(err.status)
 
 const text = (status: number, body: string) => new Response(body, { status })
 

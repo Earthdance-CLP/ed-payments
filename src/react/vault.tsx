@@ -7,7 +7,7 @@
 // The SDK is loaded under its own namespace (window.paypalVault), so it never replaces the checkout
 // buttons' SDK (window.paypal, loaded with intent=capture) on a page that shows both.
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react'
-import { loadScript, useReportBusy, useReportLoad, useSlow, type Load } from './embedded.js'
+import { loadScript, useReportLoad, useReportPress, useSlow, type Load } from './embedded.js'
 import { useAction } from 'convex/react'
 import { ConvexError } from 'convex/values'
 import type { EmbeddedPayment, OnPagePayment } from '../client/index.js'
@@ -377,7 +377,7 @@ function useCardPayment(a: {
   // A ref as well as state: once paid (or gone to the return page to find out), no press may start another payment.
   const doneRef = useRef(false)
   const [done, setDone] = useState(false)
-  const { busy, run } = useOneAtATime()
+  const { busy, run, inFlight } = useOneAtATime()
   const [error, setError] = useState<string | null>(null)
   const latest = useLatest({ capture, navigate: a.navigate, order: a.order })
   const { boxes, fields, load } = useCardFields({ clientId: a.clientId, orderKey: a.orderKey, style: withFieldStyle(a.style ?? {}), askName: a.askName }, async ({ clientId, style }) => {
@@ -403,7 +403,7 @@ function useCardPayment(a: {
       navigateTo(latest.current.navigate, ended.paid.returnUrl)
     })
 
-  return { boxes, load, error, busy: busy || done, submit }
+  return { boxes, load, error, busy: busy || done, submit, inFlight }
 }
 
 /**
@@ -429,7 +429,8 @@ function cardPayCallbacks(press: RefObject<CardPress>, latest: RefObject<{ captu
     onApprove: async ({ orderID }: { orderID: string }) => {
       press.current.outcome = 'capturing'
       const o = await captureOutcome(latest.current.capture, orderID)
-      press.current.outcome = o === 'declined' ? 'declined' : o === 'failed' && failedIsDecline ? 'failed' : 'paid'
+      // A checkout that moved to a new order takes no other card on this one: only a press that asks the app again can go on.
+      press.current.outcome = o === 'declined' || (o === 'reordered' && failedIsDecline) ? 'declined' : o === 'failed' && failedIsDecline ? 'failed' : 'paid'
     },
     onError: (err: unknown) => console.error('payments: PayPal card fields:', err),
   }
@@ -523,9 +524,9 @@ export function PaypalOnPagePayment({ clientId, start, completeReturn, submitLab
     return { orderId: onPage.orderId, returnUrl: onPage.returnUrl }
   }
   const askName = asksName(payer)
-  const { boxes, load, error, busy, submit } = useCardPayment({ clientId, order, completeReturn, navigate, style, askName, failedIsDecline: true })
+  const { boxes, load, error, busy, submit, inFlight } = useCardPayment({ clientId, order, completeReturn, navigate, style, askName, failedIsDecline: true })
   useReportLoad(load, onLoad)
-  useReportBusy(busy, onBusy)
+  useReportPress(busy, onBusy, inFlight)
   return (
     <CardForm
       boxes={boxes}

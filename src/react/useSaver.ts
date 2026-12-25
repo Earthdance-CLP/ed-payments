@@ -27,6 +27,5 @@ export function useSaver() {
       setBusy(false)
     }
   }, [])
-  const clear = useCallback(() => setError(null), [])
-  return { error, run, clear, busy }
+  return { error, run, busy }
 }

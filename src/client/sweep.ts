@@ -1,11 +1,12 @@
 // The sweep (every 10 minutes): checkouts whose outcome never came back are asked about, and
 // refunds left sending are checked.
 import type { Scheduler } from 'convex/server'
-import { getOrderOrNull, paypal } from '../core/paypal.js'
+import { captureEventOrder, captureOrderId, getOrderOrNull, paypal } from '../core/paypal.js'
 import { intentState, sessionState, stripe } from '../core/stripe.js'
 import { stripeDecline } from '../core/declines.js'
 import { ProcessorError } from '../core/types.js'
 import type { Checkout, Payments, RunActionCtx } from './index.js'
+import { goneThere, issueKey } from './reconcile.js'
 import { recheckRefund } from './refunds.js'
 import { settleIntent, sweepIntent } from './saved.js'
 import { serverErrorText } from './util.js'
@@ -60,7 +61,17 @@ export async function sweep(p: Payments, ctx: RunActionCtx & { scheduler: Schedu
     try {
       await ctx.runMutation(p.component.checkouts.noteChecked, { id: c.id, now })
       out.checked++
-      await recheckProcessing(p, ctx, c)
+      const there = await recheckProcessing(p, ctx, c)
+      // Gone at the processor, nothing will ever settle it: an issue tells a person, and is resolved if it is found after all.
+      await ctx.runMutation(p.component.issues.sync, {
+        key: issueKey(c),
+        processor: c.processor,
+        checkoutId: c.id,
+        paymentRef: c.paymentRef ?? undefined,
+        found: there ? [] : [goneThere(c)],
+        only: ['missing_there'],
+        now,
+      })
       const after = (await ctx.runQuery(p.component.checkouts.get, { id: c.id }))?.status
       if (after && after !== c.status) out.settled++
     } catch (err) {
@@ -70,6 +81,7 @@ export async function sweep(p: Payments, ctx: RunActionCtx & { scheduler: Schedu
   }
   for (const r of await ctx.runQuery(p.component.refunds.stuck, { before: now - REFUND_STUCK_MS, limit: 50 })) {
     try {
+      await ctx.runMutation(p.component.refunds.noteChecked, { refundId: r.id, now })
       await recheckRefund(p, ctx, r)
       out.refunds++
     } catch (err) {
@@ -123,23 +135,32 @@ async function sweepOne(p: Payments, ctx: RunActionCtx, c: Checkout, expired: bo
 /**
  * A payment on its way, or waiting on micro-deposits, read again from its processor and settled through the same
  * status-guarded paths as its webhooks. A verifying one back to needing a method, or canceled, has run out (the
- * component fails it as verification_expired).
+ * component fails it as verification_expired). A saved method's charge has only its payment's reference (paymentRef), so
+ * that is read instead. False when the processor has no such payment.
  */
-async function recheckProcessing(p: Payments, ctx: RunActionCtx & { scheduler: Scheduler }, c: Checkout) {
-  const id = c.processorCheckoutId
-  if (!id) return
+async function recheckProcessing(p: Payments, ctx: RunActionCtx & { scheduler: Scheduler }, c: Checkout): Promise<boolean> {
+  const { processorCheckoutId, paymentRef } = c
+  const id = processorCheckoutId ?? paymentRef
+  // Neither: nothing to ask the processor for.
+  if (!id) return true
   if (c.processor === 'paypal') {
-    const order = await p.withPaypal(ctx, (call) => getOrderOrNull(call, id))
+    const order = await p.withPaypal(ctx, async (call) => {
+      if (processorCheckoutId) return await getOrderOrNull(call, processorCheckoutId)
+      const capture = await orGone(paypal.getCapture(call, id))
+      return capture && captureEventOrder(capture, captureOrderId(capture) ?? '')
+    })
     if (order) await settlePaypalOrder(p, ctx, c.id, order)
-    return
+    return !!order
   }
   const keys = p.stripeKeys()
-  if (c.kind === 'hosted') {
-    await settleStripeSession(p, ctx, c.id, await stripe.retrieveSession(keys, id, { fetch: p.fetch }))
-    return
+  if (c.kind === 'hosted' && processorCheckoutId) {
+    const s = await orGone(stripe.retrieveSession(keys, id, { fetch: p.fetch }))
+    if (s) await settleStripeSession(p, ctx, c.id, s)
+    return !!s
   }
-  const pi = await stripe.paymentIntent(keys, id, { fetch: p.fetch })
-  if (await settleIntent(p, ctx, c, pi)) return
+  const pi = await orGone(stripe.paymentIntent(keys, id, { fetch: p.fetch }))
+  if (!pi) return false
+  if (await settleIntent(p, ctx, c, pi)) return true
   const state = intentState(pi)
   if (state === 'open' || state === 'canceled') {
     const reason = pi.last_payment_error?.message ?? 'The bank payment failed.'
@@ -152,5 +173,16 @@ async function recheckProcessing(p: Payments, ctx: RunActionCtx & { scheduler: S
       verificationExpired: c.status === 'verifying',
       now: Date.now(),
     })
+  }
+  return true
+}
+
+/** What was read, or null when the processor has no such thing (404). */
+async function orGone<T>(read: Promise<T>): Promise<T | null> {
+  try {
+    return await read
+  } catch (err) {
+    if (err instanceof ProcessorError && err.status === 404) return null
+    throw err
   }
 }

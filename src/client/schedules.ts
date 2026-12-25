@@ -181,6 +181,9 @@ async function startScheduleCheckoutOnce<T>(
   let paypalCustomerId: string | undefined
   if (a.processor === 'stripe') {
     p.stripeKeys()
+    // The start is counted only when its checkout is made, below: an owner new to Stripe is counted here too, so no one can
+    // have Customers made without end.
+    if (!a.stripeCustomerId && !(await ctx.runQuery(p.component.customers.byOwner, { app: p.app, owner: a.owner }))) await p.takeLimits(ctx, 'customer', a.payer.email, 1, a.limitKey)
     const customer = await ensureCustomer(p, ctx, a.owner, a.payer, a.stripeCustomerId)
     if (!customer) throw new ConvexError('Couldn’t set up a payer here.')
     stripeCustomerId = customer.stripeCustomerId
