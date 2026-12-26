@@ -2,6 +2,14 @@
 
 What changed in each release, and what an app that uses the library has to do about it. Newest first.
 
+## Unreleased
+
+Nothing to do.
+
+- **Processor scripts that fail at once:** a script that failed while it was being added to the page (in happy-dom, always) threw
+  "Cannot access 'p' before initialization" as an uncaught error, which fails a Vitest run whose tests all pass. It is now an
+  ordinary failed load, forgotten so the next mount tries again.
+
 ## v0.17.0
 
 Fixes from the 2026-12-24 audit. Nothing breaks an app's typecheck or needs a migration (new fields are optional), but check the
