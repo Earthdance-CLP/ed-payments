@@ -5,7 +5,7 @@ Status: accepted
 
 ## Context
 
-The library abandons a checkout nobody paid (24 hours on the page, at Stripe's expiry when hosted) and cancels the payment at the processor, but it didn't tell the app. ed-schedule ran its own 3-day timer for donations, and its other unpaid orders stayed `pending` forever.
+The library abandons a checkout nobody paid (three hours after the press unless the app passes `expiresAt`, 24 hours for an on-session retry) and cancels the payment at the processor, but it didn't tell the app. ed-schedule ran its own 3-day timer for donations, and its other unpaid orders stayed `pending` forever.
 
 ## Decision
 

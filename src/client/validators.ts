@@ -97,8 +97,8 @@ export function callbackArgs<C extends GenericValidator>(context: C) {
      */
     verifying: { ...b, paymentRef: v.string(), amountCents: v.number(), verifyUrl: v.string(), arrivesAt: v.number(), deadline: v.number() },
     /**
-     * abandoned: the library gave up on a checkout nobody paid, and closed it at the processor. reason: expired (24 hours
-     * after an on-page press, at Stripe's session expiry, a PayPal order never approved), cancelled (its payer closed it),
+     * abandoned: the library gave up on a checkout nobody paid, and closed it at the processor. reason: expired (three
+     * hours after the press unless the app passed expiresAt, 24 hours for an on-session retry), cancelled (its payer closed it),
      * replaced (a later press or retry for the same thing is taking its place; that start can still fail). The reason is
      * information only: act whenever this checkout is the latest your records hold for the thing. Never for one verifying
      * or processing, nor for one closed because another payment of the thing came first (onPaid / onProcessing told that).

@@ -99,8 +99,8 @@ its payment canceled at Stripe (one made on Stripe's hosted page can't be; money
 `useCheckoutReturn` gives it as the `verifying` state; `CheckoutVerifying` words it (README, the return page).
 
 **Abandoned checkouts (`on.abandoned`).** Optional. Called, in the transaction that abandons it, whenever the library gives
-up on a checkout nobody paid and closes it at the processor, with `reason`: `expired` (an on-page press after 24 hours,
-a hosted session at Stripe's expiry, a PayPal order never approved; all through the sweep or Stripe's
+up on a checkout nobody paid and closes it at the processor, with `reason`: `expired` (three hours after the press,
+on the app's page or the processor's, unless the app passed `expiresAt`; an on-session retry after 24 hours; all through the sweep or Stripe's
 `checkout.session.expired`), `cancelled` (the payer closed it: `cancel` / `cancelCheckout`, PayPal's cancel page; or an admin gave up one waiting on micro-deposits),
 or `replaced` (a later press, or a later on-session retry, for the same thing is taking its place). Never for a
 `processing` checkout, for a `verifying` one only when it is given up, nor for one the library closes because another payment of the

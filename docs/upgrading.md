@@ -82,8 +82,8 @@ after upgrading, for the new event.
   Before, Stripe Checkout's own default let a payer fall back to micro-deposits, which the library then recorded as
   `processing`.
 - **`on.abandoned`** (optional, `payments.args.abandoned`): told whenever the library gives up on a checkout nobody paid,
-  with `reason`: `expired` (an on-page press after 24 hours, a hosted session at Stripe's expiry, a PayPal order never
-  approved), `cancelled` (the payer closed it) or `replaced` (a later press or retry for the same thing is taking its place).
+  with `reason`: `expired` (three hours after the press, on the app's page or the processor's, unless the app passed
+  `expiresAt`; an on-session retry after 24 hours), `cancelled` (the payer closed it) or `replaced` (a later press or retry for the same thing is taking its place).
   Never for a `verifying` or `processing` one, nor for one closed because another payment of the thing came first (`onPaid`
   / `onProcessing` told that). Only checkouts started after the upgrade carry it (the callbacks are stored on each
   checkout), so mark older unpaid records yourself once. The reason is information only: act whenever the abandoned
