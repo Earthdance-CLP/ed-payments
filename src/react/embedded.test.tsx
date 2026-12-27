@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { StrictMode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { forgetScripts, GIVE_UP_MS, paypalSdkUrl, STRIPE_JS, StripeEmbeddedCheckout } from './embedded.js'
+import { forgetScripts, GIVE_UP_MS, loadScript, paypalSdkUrl, STRIPE_JS, StripeEmbeddedCheckout } from './embedded.js'
 import { PaypalButtons, PaypalCaptureButton } from './paypalButtons.js'
 import type { CompleteReturnRef } from './types.js'
 
@@ -331,4 +331,17 @@ test('PayPal: once captured and gone to the return page, a press on the buttons 
   await act(async () => buttons[0].onApprove({ orderID: await buttons[0].createOrder() }, {}))
   expect(navigate).toHaveBeenCalledTimes(1)
   await expect(buttons[0].createOrder()).rejects.toThrow()
+})
+
+test('a script that fails while it is being added rejects as any other failure, and the next load tries afresh', async () => {
+  const src = 'https://scripts.example/blocked.js'
+  vi.spyOn(document.head, 'appendChild').mockImplementationOnce((node) => {
+    node.dispatchEvent(new Event('error'))
+    return node
+  })
+  await expect(loadScript(src, 'Blocked')).rejects.toThrow('Couldn’t load scripts.example.')
+
+  const again = loadScript(src, 'document')
+  scripts.find((s) => s.src === src)?.dispatchEvent(new Event('load'))
+  await expect(again).resolves.toBeUndefined()
 })

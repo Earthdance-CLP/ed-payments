@@ -48,7 +48,6 @@ export function loadScript(src: string, global: string, attributes: Record<strin
     for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value)
     const fail = (why = `Couldn’t load ${new URL(src).host}.`) => {
       clearTimeout(timer)
-      if (loading.get(src) === p) loading.delete(src)
       el.remove()
       reject(new Error(why))
     }
@@ -64,6 +63,10 @@ export function loadScript(src: string, global: string, attributes: Record<strin
     document.head.appendChild(el)
   })
   loading.set(src, p)
+  // Here, not in `fail`: a script can fail while it is being added, before `p` is kept.
+  p.catch(() => {
+    if (loading.get(src) === p) loading.delete(src)
+  })
   return p
 }
 
