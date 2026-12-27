@@ -1784,14 +1784,17 @@ describe('the sweep', () => {
     expect((await status(a.checkoutId)).status).toBe('abandoned')
   })
 
-  test('an on-page checkout nobody paid is abandoned at 24 hours and the app told why (onAbandoned, expired); one verifying or processing is left and not told', async () => {
+  test('an on-page checkout nobody paid is abandoned after three hours and the app told why (onAbandoned, expired); one verifying or processing is left and not told', async () => {
     const { t, post, status, calls, later } = setup()
     const left = await t.action(api.shop.buyOnPage, { processor: 'stripe', method: 'card', refId: 'a1', email: 'b@example.org' })
     const waiting = await t.action(api.shop.buyOnPage, { processor: 'stripe', method: 'ach', refId: 'a2', email: 'b@example.org', bankVerification: 'microdeposits' })
     await post('/stripe/webhook', await stripe.confirm((await status(waiting.checkoutId)).processorCheckoutId!, 'microdeposits'))
     const onWay = await t.action(api.shop.buyOnPage, { processor: 'stripe', method: 'ach', refId: 'a3', email: 'b@example.org' })
     await post('/stripe/webhook', await stripe.confirm((await status(onWay.checkoutId)).processorCheckoutId!, 'bank'))
-    later(25 * 60 * 60_000)
+    later(3 * 60 * 60_000 - 60_000)
+    await t.action(internal.paymentsWorker.sweep, {})
+    expect((await status(left.checkoutId)).status).toBe('pending')
+    later(2 * 60_000)
     await t.action(internal.paymentsWorker.sweep, {})
     expect(await Promise.all([left, waiting, onWay].map(async (c) => (await status(c.checkoutId)).status))).toEqual(['abandoned', 'verifying', 'processing'])
     expect((await calls('onAbandoned')).map((c) => c.args)).toMatchObject([{ checkoutId: left.checkoutId, ref: { id: 'a1' }, reason: 'expired' }])
