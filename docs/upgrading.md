@@ -2,7 +2,7 @@
 
 What changed in each release, and what an app that uses the library has to do about it. Newest first.
 
-## Unreleased
+## v0.17.1
 
 Nothing to do.
 
